@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-# -----------------------
-# 彩色输出函数
+# 自包含安装包，单独更新 sb 不需要下载其他脚本。
+panel_source() {
+cat <<'SB_SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+BASE=/etc/sing-box
+CONFIG_PATH=$BASE/config.json
+META=$BASE/.sb-meta.json
+SERVICE_NAME=sing-box
+PANEL=/usr/local/bin/sb
+URL=https://raw.githubusercontent.com/brian952700/singbox-deploy/main/install-singbox-yyds.sh
+OS=unknown
+PAGE_SIZE=12
+
 status_line() {
     local color="$1" label="$2"
     shift 2
@@ -17,478 +32,223 @@ info() { status_line 34 '[信息]' "$@"; }
 ok()   { status_line 32 '[成功]' "$@"; }
 warn() { status_line 33 '[警告]' "$@"; }
 err()  { status_line 31 '[失败]' "$@" >&2; }
-
-step() {
-    printf '\n'
-    status_line 34 "[$1/5]" "$2"
+panel_heading() {
+    printf '\n  ────────────────────────────────────\n'
+    status_line 34 "  $1"
+    printf '  ────────────────────────────────────\n\n'
 }
 
-field() { printf '    %s  %s\n' "$1" "$2"; }
-
-show_protocol_ports() {
-    if $ENABLE_SS; then field 'Shadowsocks' "$PORT_SS"; fi
-    if $ENABLE_HY2; then field 'Hysteria2' "$PORT_HY2/UDP"; fi
-    if $ENABLE_TUIC; then field 'TUIC' "$PORT_TUIC/UDP"; fi
-    if $ENABLE_REALITY; then field 'VLESS Reality' "$PORT_REALITY/TCP"; fi
-    if $ENABLE_ANYTLS; then field 'AnyTLS Reality' "$PORT_ANYTLS/TCP"; fi
+panel_section() {
+    status_line 34 "  $1"
 }
 
-# -----------------------
-# 检测系统类型
+panel_pause() {
+    local reply
+    printf '\n按回车返回…'
+    IFS= read -r reply || return 0
+}
+
+confirm() {
+    local reply
+    printf '\n%s [y/N] ' "$1"
+    IFS= read -r reply && [[ "$reply" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
+}
+
 detect_os() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        OS_ID="${ID:-}"
-        OS_ID_LIKE="${ID_LIKE:-}"
-    else
-        OS_ID=""
-        OS_ID_LIKE=""
-    fi
-
-    if echo "$OS_ID $OS_ID_LIKE" | grep -qi "alpine"; then
-        OS="alpine"
-    elif echo "$OS_ID $OS_ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
-        OS="debian"
-    elif echo "$OS_ID $OS_ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
-        OS="redhat"
-    else
-        OS="unknown"
-    fi
+    local ID="" ID_LIKE=""
+    if [[ -r /etc/os-release ]]; then . /etc/os-release; fi
+    case "$ID $ID_LIKE" in
+        *alpine*) OS=alpine ;;
+        *debian*|*ubuntu*) OS=debian ;;
+        *centos*|*rhel*|*fedora*|*rocky*|*almalinux*) OS=redhat ;;
+    esac
 }
 
-
-# -----------------------
-# 检查 root 权限
 check_root() {
-    if [ "$(id -u)" != "0" ]; then
-        err "此脚本需要 root 权限"
-        err "请使用: sudo bash -c \"\$(curl -fsSL ...)\" 或切换到 root 用户"
-        exit 1
-    fi
+    (( EUID == 0 )) || { err "请以 root 运行"; exit 1; }
+    detect_os
 }
 
-install_sb() {
-    local sb_path=/usr/local/bin/sb temporary
-    mkdir -p /usr/local/bin || return 1
-    temporary=$(mktemp /usr/local/bin/.sb.XXXXXXXX) || return 1
-    if ! cat > "$temporary" <<'SB_SCRIPT'
-#!/usr/bin/env bash
-set -euo pipefail
+lock_panel() {
+    command -v flock >/dev/null || { err "缺少 flock，请安装 util-linux 或 Alpine 的 flock"; return 1; }
+    exec 9>/run/sing-box-sb.lock || return 1
+    flock -n 9 || { err "另一个安装或管理会话正在运行"; return 1; }
+}
 
-status_line() {
-    local color="$1" label="$2"
-    shift 2
-    if [[ -t 1 && -z "${NO_COLOR+x}" && "${TERM:-dumb}" != dumb ]]; then
-        printf '\033[1;%sm%s\033[0m %s\n' "$color" "$label" "$*"
+service_cmd() {
+    if [[ "$OS" == alpine ]]; then
+        rc-service "$SERVICE_NAME" "$1" 9>&-
+    elif [[ "$1" == status ]]; then
+        systemctl status "$SERVICE_NAME" --no-pager
     else
-        printf '%s %s\n' "$label" "$*"
+        systemctl "$1" "$SERVICE_NAME" 9>&-
     fi
 }
 
-info() { status_line 34 '[信息]' "$@"; }
-warn() { status_line 33 '[警告]' "$@"; }
-err()  { status_line 31 '[失败]' "$@" >&2; }
-
-CONFIG_PATH="/etc/sing-box/config.json"
-CACHE_FILE="/etc/sing-box/.config_cache"
-SERVICE_NAME="sing-box"
-
-if (( EUID != 0 )); then err "请以 root 运行 sb"; exit 1; fi
-if command -v flock >/dev/null; then
-    exec 9>/run/sing-box-sb.lock
-    flock -n 9 || { err "另一个 sb 会话正在运行"; exit 1; }
-fi
-
-# 检测系统
-detect_os() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        ID="${ID:-}"
-        ID_LIKE="${ID_LIKE:-}"
+running() {
+    if [[ "$OS" == alpine ]]; then
+        rc-service "$SERVICE_NAME" status >/dev/null 2>&1
     else
-        ID=""
-        ID_LIKE=""
-    fi
-
-    if echo "$ID $ID_LIKE" | grep -qi "alpine"; then
-        OS="alpine"
-    elif echo "$ID $ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
-        OS="debian"
-    elif echo "$ID $ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
-        OS="redhat"
-    else
-        OS="unknown"
+        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
     fi
 }
 
-detect_os
-
-# 服务控制
-service_start() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" start || systemctl start "$SERVICE_NAME"
-}
-service_stop() {
-    [ "$OS" = "alpine" ] && rc-service "$SERVICE_NAME" stop || systemctl stop "$SERVICE_NAME"
-}
-service_restart() {
-    if [ "$OS" = "alpine" ]; then rc-service "$SERVICE_NAME" restart; else systemctl restart "$SERVICE_NAME"; fi
-}
-service_status() {
-    if [ "$OS" = "alpine" ]; then rc-service "$SERVICE_NAME" status; else systemctl status "$SERVICE_NAME" --no-pager; fi
+restart_checked() {
+    service_cmd restart || return 1
+    sleep 2
+    running
 }
 
-# 生成随机值
-rand_port() { shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50001 + 10000)); }
-rand_pass() { openssl rand -base64 16 | tr -d '\n\r' || head -c 16 /dev/urandom | base64 | tr -d '\n\r'; }
-rand_uuid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16 | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1\2\3\4-\5\6-\7\8-\9\10-\11\12\13\14\15\16/'; }
+rand_uuid() { cat /proc/sys/kernel/random/uuid; }
+rand_pass() { openssl rand -base64 16; }
 
-# URL 编码
-url_encode() {
-    printf "%s" "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/+/%2B/g' -e 's/\//%2F/g' -e 's/=/%3D/g'
+valid_port() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
 }
 
-# 读取配置
-read_config() {
-    if [ ! -f "$CONFIG_PATH" ]; then
-        err "未找到配置文件: $CONFIG_PATH"
-        return 1
-    fi
-    
-    # 优先加载 .protocols 文件（确认协议标记）
-    PROTOCOL_FILE="/etc/sing-box/.protocols"
-    if [ -f "$PROTOCOL_FILE" ]; then
-        . "$PROTOCOL_FILE"
-    fi
-    
-    # 加载缓存文件（包含端口密码等详细配置）
-    if [ -f "$CACHE_FILE" ]; then
-        . "$CACHE_FILE"
-    fi
-    
-    # 确保有默认值
-    REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
-    ENABLE_ANYTLS="${ENABLE_ANYTLS:-false}"
-    CUSTOM_IP="${CUSTOM_IP:-}"
-
-    # 读取各协议配置
-    if [ "${ENABLE_SS:-false}" = "true" ]; then
-        SS_PORT=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        SS_PSK=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .password // empty' "$CONFIG_PATH" | head -n1)
-        SS_METHOD=$(jq -r '.inbounds[] | select(.type=="shadowsocks") | .method // empty' "$CONFIG_PATH" | head -n1)
-    fi
-    
-    if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        HY2_PORT=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        HY2_PSK=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
-    fi
-    
-    if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        TUIC_PORT=$(jq -r '.inbounds[] | select(.type=="tuic") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-        TUIC_UUID=$(jq -r '.inbounds[] | select(.type=="tuic") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
-        TUIC_PSK=$(jq -r '.inbounds[] | select(.type=="tuic") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
-    fi
-    
-# Reality 公共参数（Reality / AnyTLS 共用）
-if [ "${ENABLE_REALITY:-false}" = "true" ] || [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
-    REALITY_SID=$(jq -r '
-        .inbounds[]
-        | select(.tls.reality.enabled == true)
-        | .tls.reality.short_id[0] // empty
-    ' "$CONFIG_PATH" | head -n1)
-
-    [ -f /etc/sing-box/.reality_pub ] && REALITY_PUB=$(cat /etc/sing-box/.reality_pub)
-fi
-
-# VLESS Reality 专属参数
-if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-    REALITY_PORT=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-
-    REALITY_UUID=$(jq -r '.inbounds[] | select(.type=="vless") | .users[0].uuid // empty' "$CONFIG_PATH" | head -n1)
-
-    REALITY_PK=$(jq -r '.inbounds[] | select(.type=="vless") | .tls.reality.private_key // empty' "$CONFIG_PATH" | head -n1)
-fi
-
-if [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
-    ANYTLS_PORT=$(jq -r '.inbounds[] | select(.type=="anytls") | .listen_port // empty' "$CONFIG_PATH" | head -n1)
-    ANYTLS_USER=$(jq -r '.inbounds[] | select(.type=="anytls") | .users[0].name // empty' "$CONFIG_PATH" | head -n1)
-    ANYTLS_PSK=$(jq -r '.inbounds[] | select(.type=="anytls") | .users[0].password // empty' "$CONFIG_PATH" | head -n1)
-fi
+networks() {
+    case "$1" in
+        hysteria2|tuic) echo udp ;;
+        shadowsocks) echo 'tcp udp' ;;
+        *) echo tcp ;;
+    esac
 }
 
-# 获取公网IP（原始方法）
-get_public_ip() {
-    local ip=""
-    for url in "https://api.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me"; do
-        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
-        [ -n "$ip" ] && echo "$ip" && return 0
+port_free() {
+    local protocol hex file
+    printf -v hex '%04X' "$2"
+    for protocol in $(networks "$1"); do
+        for file in "/proc/net/$protocol" "/proc/net/${protocol}6"; do
+            [[ -r "$file" ]] || continue
+            if awk -v p=":$hex" -v proto="$protocol" '
+                $2 ~ (p "$") && (proto=="udp" || $4=="0A") {found=1;exit}
+                END {exit !found}' "$file"; then return 1; fi
+        done
     done
-    echo "YOUR_SERVER_IP"
 }
 
-# 生成并保存URI
-generate_uris() {
-    read_config || return 1
-
-    # 优先使用用户自定义入口 IP
-    if [ -n "${CUSTOM_IP:-}" ]; then
-        PUBLIC_IP="$CUSTOM_IP"
-    else
-        PUBLIC_IP=$(get_public_ip)
-    fi
-
-    node_suffix=$(cat /root/node_names.txt 2>/dev/null || echo "")
-    
-    URI_FILE="/etc/sing-box/uris.txt"
-    > "$URI_FILE"
-    
-    if [ "${ENABLE_SS:-false}" = "true" ]; then
-        ss_userinfo="${SS_METHOD}:${SS_PSK}"
-        ss_encoded=$(url_encode "$ss_userinfo")
-        ss_b64=$(printf "%s" "$ss_userinfo" | base64 -w0 2>/dev/null || printf "%s" "$ss_userinfo" | base64 | tr -d '\n')
-        
-        echo "=== Shadowsocks (SS) ===" >> "$URI_FILE"
-        echo "ss://${ss_encoded}@${PUBLIC_IP}:${SS_PORT}#ss${node_suffix}" >> "$URI_FILE"
-        echo "ss://${ss_b64}@${PUBLIC_IP}:${SS_PORT}#ss${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        hy2_encoded=$(url_encode "$HY2_PSK")
-        echo "=== Hysteria2 (HY2) ===" >> "$URI_FILE"
-        echo "hy2://${hy2_encoded}@${PUBLIC_IP}:${HY2_PORT}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        tuic_encoded=$(url_encode "$TUIC_PSK")
-        echo "=== TUIC ===" >> "$URI_FILE"
-        echo "tuic://${TUIC_UUID}:${tuic_encoded}@${PUBLIC_IP}:${TUIC_PORT}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-        REALITY_SNI="${REALITY_SNI:-addons.mozilla.org}"
-        echo "=== VLESS Reality ===" >> "$URI_FILE"
-        echo "vless://${REALITY_UUID}@${PUBLIC_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-    
-    if [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
-        anytls_user_encoded=$(url_encode "$ANYTLS_USER")
-        anytls_pass_encoded=$(url_encode "$ANYTLS_PSK")
-        echo "=== AnyTLS Reality ===" >> "$URI_FILE"
-        echo "anytls://${anytls_pass_encoded}@${PUBLIC_IP}:${ANYTLS_PORT}/?security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#anytls${node_suffix}" >> "$URI_FILE"
-        echo "" >> "$URI_FILE"
-    fi
-
-    info "URI 已保存到: $URI_FILE"
-}
-
-# 查看URI
-action_view_uri() {
-    info "正在生成并显示 URI..."
-    generate_uris || { err "生成 URI 失败"; return 1; }
-    echo ""
-    cat /etc/sing-box/uris.txt
-}
-
-# 查看配置文件路径
-action_view_config() {
-    echo "$CONFIG_PATH"
-}
-
-# 编辑配置
-action_edit_config() {
-    if [ ! -f "$CONFIG_PATH" ]; then
-        err "配置文件不存在: $CONFIG_PATH"
-        return 1
-    fi
-    
-    ${EDITOR:-nano} "$CONFIG_PATH" 2>/dev/null || ${EDITOR:-vi} "$CONFIG_PATH"
-    
-    if command -v sing-box >/dev/null 2>&1; then
-        if sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
-            info "配置校验通过,已重启服务"
-            service_restart || warn "重启失败"
-            generate_uris || true
-        else
-            warn "配置校验失败,服务未重启"
+get_public_ip() {
+    local url ip
+    for url in https://api.ipify.org https://ipinfo.io/ip https://ifconfig.me; do
+        ip=$(curl -fsS --connect-timeout 2 --max-time 4 "$url" 2>/dev/null) || continue
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$ip" =~ ^[[:xdigit:]:]+:[:]?[[:xdigit:]:]+$ ]]; then
+            printf '%s' "$ip"
+            return 0
         fi
-    fi
+    done
+    return 1
 }
 
-# 重置SS端口
-action_reset_ss() {
-    read_config || return 1
-    
-    if [ "${ENABLE_SS:-false}" != "true" ]; then
-        err "SS 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 SS 端口(回车保持 $SS_PORT): " new_port
-    new_port="${new_port:-$SS_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="shadowsocks" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 SS 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置HY2端口
-action_reset_hy2() {
-    read_config || return 1
-    
-    if [ "${ENABLE_HY2:-false}" != "true" ]; then
-        err "HY2 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 HY2 端口(回车保持 $HY2_PORT): " new_port
-    new_port="${new_port:-$HY2_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="hysteria2" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 HY2 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置TUIC端口
-action_reset_tuic() {
-    read_config || return 1
-    
-    if [ "${ENABLE_TUIC:-false}" != "true" ]; then
-        err "TUIC 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 TUIC 端口(回车保持 $TUIC_PORT): " new_port
-    new_port="${new_port:-$TUIC_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="tuic" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 TUIC 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置Vless Reality端口
-action_reset_reality() {
-    read_config || return 1
-    
-    if [ "${ENABLE_REALITY:-false}" != "true" ]; then
-        err "Vless Reality 协议未启用"
-        return 1
-    fi
-    
-    read -p "输入新的 Vless Reality 端口(回车保持 $REALITY_PORT): " new_port
-    new_port="${new_port:-$REALITY_PORT}"
-    
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-    
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-    
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="vless" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-    
-    info "已启动服务并更新 Vless Reality 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 重置AnyTLS Reality端口
-action_reset_anytls() {
-    read_config || return 1
-
-    if [ "${ENABLE_ANYTLS:-false}" != "true" ]; then
-        err "AnyTLS Reality 协议未启用"
-        return 1
-    fi
-
-    read -p "输入新的 AnyTLS Reality 端口(回车保持 $ANYTLS_PORT): " new_port
-    new_port="${new_port:-$ANYTLS_PORT}"
-
-    info "正在停止服务..."
-    service_stop || warn "停止服务失败"
-
-    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
-
-    jq --argjson port "$new_port" '
-    .inbounds |= map(if .type=="anytls" then .listen_port = $port else . end)
-    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
-
-    info "已启动服务并更新 AnyTLS Reality 端口: $new_port"
-    service_start || warn "启动服务失败"
-    sleep 1
-    generate_uris || warn "生成 URI 失败"
-}
-
-# 更新sing-box
-action_update() {
-    info "开始更新 sing-box..."
-    if [ "$OS" = "alpine" ]; then
-        apk update && apk upgrade sing-box || bash <(curl -fsSL https://sing-box.app/install.sh)
+# 旧版缓存按数据读取，不执行里面的 shell 文本。
+read_meta() {
+    local line
+    CUSTOM_IP="" NODE_SUFFIX=""
+    if [[ -s "$META" ]]; then
+        local -a values
+        local data
+        data=$(jq -er 'select(type=="object") | (.address // ""), (.suffix // ""), "-"' "$META") || {
+            err "连接地址文件无效，请检查 $META"; return 1;
+        }
+        mapfile -t values <<< "$data"
+        CUSTOM_IP=${values[0]:-}
+        NODE_SUFFIX=${values[1]:-}
     else
-        bash <(curl -fsSL https://sing-box.app/install.sh)
-    fi
-    
-    info "更新完成,已重启服务..."
-    if command -v sing-box >/dev/null 2>&1; then
-        NEW_VER=$(sing-box version 2>/dev/null | head -n1)
-        info "当前版本: $NEW_VER"
-        service_restart || warn "重启失败"
+        if [[ -f "$BASE/.config_cache" ]]; then
+            while IFS= read -r line; do
+                if [[ "$line" == CUSTOM_IP=* ]]; then CUSTOM_IP=${line#CUSTOM_IP=}; fi
+            done < "$BASE/.config_cache"
+        fi
+        if [[ -f /root/node_names.txt ]]; then IFS= read -r NODE_SUFFIX </root/node_names.txt || true; fi
     fi
 }
 
-# 卸载
-action_uninstall() {
-    read -p "确认卸载 sing-box?(y/N): " confirm
-    [[ ! "$confirm" =~ ^[Yy]$ ]] && info "已取消" && return 0
-    
-    info "正在卸载..."
-    service_stop || true
-    if [ "$OS" = "alpine" ]; then
-        rc-update del sing-box default 2>/dev/null || true
-        rm -f /etc/init.d/sing-box
-        apk del sing-box 2>/dev/null || true
-    else
-        systemctl stop sing-box 2>/dev/null || true
-        systemctl disable sing-box 2>/dev/null || true
-        rm -f /etc/systemd/system/sing-box.service
-        systemctl daemon-reload 2>/dev/null || true
-        apt purge -y sing-box >/dev/null 2>&1 || true
+write_meta() {
+    jq -n --arg address "$CUSTOM_IP" --arg suffix "$NODE_SUFFIX" \
+        '{address:$address,suffix:$suffix}' > "$1"
+}
+
+# 入口、账号详情及安装输出统一在这里生成。只在明确选择导出时写文件。
+show_link() {
+    local i="$1" j="$2" host pub=""
+    read_meta || return 1
+    host=$CUSTOM_IP
+    if [[ -z "$host" ]]; then
+        if [[ -z "${DETECTED_IP:-}" ]]; then
+            DETECTED_IP=$(get_public_ip) || { err "无法自动检测地址，请在配置菜单设置连接地址"; return 1; }
+        fi
+        host=$DETECTED_IP
     fi
-    rm -rf /etc/sing-box /var/log/sing-box* /usr/local/bin/sb /usr/bin/sing-box /root/node_names.txt 2>/dev/null || true
-    info "卸载完成"
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then host="[$host]"; fi
+    if [[ -s "$BASE/.reality_pub" ]]; then pub=$(<"$BASE/.reality_pub"); fi
+    jq -er --argjson i "$i" --argjson j "$j" --arg host "$host" --arg pub "$pub" --arg suffix "$NODE_SUFFIX" '
+        .inbounds[$i] as $in
+        | ($in.users[$j] // {}) as $u
+        | ($in.type) as $t
+        | ($u.name // (if $t=="shadowsocks" then "SS" else "未命名账号" end)) as $name
+        | ($host + ":" + ($in.listen_port|tostring)) as $addr
+        | (($in.tls.server_name // $in.tls.reality.handshake.server // "www.bing.com")|@uri) as $sni
+        | (($u.password // "")|@uri) as $pass
+        | (($t+"-"+$name+$suffix)|@uri) as $label
+        | (if $t=="shadowsocks" then
+              ($in.method+":"+$in.password) as $ss
+              | ["ss://\($ss|@uri)@\($addr)#\($label)", "ss://\($ss|@base64)@\($addr)#\($label)"]
+           elif $in.users[$j] == null then error("找不到该用户")
+           elif $t=="hysteria2" then ["hy2://\($pass)@\($addr)/?sni=\($sni)&alpn=h3&insecure=1#\($label)"]
+           elif $t=="tuic" then ["tuic://\($u.uuid):\($pass)@\($addr)/?congestion_control=\($in.congestion_control // "bbr")&alpn=h3&sni=\($sni)&insecure=1#\($label)"]
+           elif $in.tls.reality.enabled != true or $pub=="" then error("缺少 REALITY 配置或公钥")
+           else
+             ("security=reality&sni=\($sni)&fp=chrome&pbk=\($pub)&sid=\($in.tls.reality.short_id[0] // "")") as $params
+             | if $t=="vless" then ["vless://\($u.uuid)@\($addr)?encryption=none&flow=\(($u.flow // "")|@uri)&\($params)#\($label)"]
+               else ["anytls://\($pass)@\($addr)/?\($params)#\($label)"] end
+           end) as $links
+        | "\n  \($t) · \($in.listen_port) · \($name)", $links[]
+    ' "$CONFIG_PATH"
+}
+
+# 每次写配置都先生成私有副本。临时目录与正式文件位于同一文件系统。
+begin_change() {
+    TX=$(mktemp -d "$BASE/.sb-change.XXXXXX") || return 1
+    trap 'rm -rf -- "$TX"' EXIT
+    trap 'exit 130' INT TERM HUP
+    cp "$CONFIG_PATH" "$TX/original.json" || return 1
+    cp "$TX/original.json" "$TX/config.json" || return 1
+    chmod 600 "$TX/"*.json
+}
+
+apply_change() {
+    local active=false
+    if cmp -s "$TX/original.json" "$TX/config.json"; then info "配置未改变"; return 0; fi
+    if ! jq -e 'type=="object" and (.inbounds|type=="array")' "$TX/config.json" >/dev/null ||
+       ! sing-box check -c "$TX/config.json"; then
+        err "配置未通过校验，原文件和服务保持不变"
+        return 1
+    fi
+    running && active=true
+    cmp -s "$TX/original.json" "$CONFIG_PATH" || { err "配置已被其他进程更改，请刷新后重试"; return 1; }
+    chmod 600 "$TX/config.json" || return 1
+    cp "$TX/original.json" "$TX/previous" && mv -f "$TX/previous" "$BASE/config.json.bak" || return 1
+    trap '' INT HUP TERM
+    mv -f "$TX/config.json" "$CONFIG_PATH" || return 1
+    if $active && ! restart_checked; then
+        err "服务重启失败，正在恢复原配置"
+        if mv -f "$TX/original.json" "$CONFIG_PATH"; then
+            if restart_checked; then warn "已恢复原配置和服务"; else err "已恢复配置，服务仍异常，请查看日志"; fi
+        else
+            err "恢复失败，请使用 $BASE/config.json.bak"
+        fi
+        return 1
+    fi
+    if $active; then ok "配置已生效，服务运行中"; else ok "已保存配置，服务保持停止"; fi
+}
+
+user_protocol_name() {
+    case "$1" in
+        shadowsocks) printf 'Shadowsocks' ;;
+        hysteria2) printf '%s' 'Hysteria2' ;;
+        tuic) printf '%s' 'TUIC' ;;
+        vless) printf '%s' 'VLESS + REALITY' ;;
+        anytls) printf '%s' 'AnyTLS + REALITY' ;;
+    esac
 }
 
 # 解析分享链接；通过标准输入传递凭据，避免写入命令行参数。
@@ -539,10 +299,10 @@ parse_user_outbound() {
     [[ "$address" =~ $address_pattern ]] || return 1
     server="${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}"
     port=$((10#${BASH_REMATCH[4]}))
-    (( port > 0 && port <= 65535 )) || return 1
+    (( port > 0 && port <= 65535 )) || { err "端口必须在 1–65535 之间"; return 1; }
 
     if [[ "$scheme" == ss ]]; then
-        [[ -z "$query" ]] || return 1
+        [[ -z "$query" ]] || { err "SS 暂不支持插件或额外查询参数"; return 1; }
         if ! $legacy; then auth=$(decode_share_component "$auth") || return 1; fi
         if [[ "$auth" != *:* ]]; then auth=$(decode_share_base64 "$auth") || return 1; fi
         [[ "$auth" == *:* ]] || return 1
@@ -562,7 +322,7 @@ parse_user_outbound() {
         key="${pair%%=*}"
         case "$key" in
             type|security|flow|encryption|sni|fp|pbk|sid|alpn|host|path|serviceName|mode|headerType) ;;
-            *) return 1 ;;
+            *) err "链接含不支持的参数，请检查传输方式与客户端附加选项"; return 1 ;;
         esac
         [[ ! -v 'params[$key]' ]] || return 1
         value=$(decode_share_component "${pair#*=}") || return 1
@@ -587,7 +347,7 @@ parse_user_outbound() {
             [[ "${params[mode]:-gun}" == gun && -z "${params[host]:-}${params[path]:-}" ]] || return 1
             transport_json=$(jq -cn --arg service "${params[serviceName]:-}" '{type:"grpc",service_name:$service}') || return 1
             ;;
-        *) return 1 ;;
+        *) err "暂不支持该传输方式，请使用 TCP、WebSocket 或普通 gRPC"; return 1 ;;
     esac
     case "$security" in
         none)
@@ -595,7 +355,7 @@ parse_user_outbound() {
             ;;
         tls|reality)
             if [[ "$security" == reality ]]; then
-                [[ -n "${params[pbk]:-}" && -n "${params[sni]:-}" ]] || return 1
+                [[ -n "${params[pbk]:-}" && -n "${params[sni]:-}" ]] || { err "REALITY 链接缺少 pbk 或 sni"; return 1; }
             else
                 [[ -z "${params[pbk]:-}${params[sid]:-}" ]] || return 1
             fi
@@ -611,7 +371,7 @@ parse_user_outbound() {
                    else {} end)
             ') || return 1
             ;;
-        *) return 1 ;;
+        *) err "不支持该安全模式"; return 1 ;;
     esac
     printf '%s' "$auth" | jq -cRs --arg server "$server" --argjson port "$port" --arg flow "$flow" \
         --argjson tls "$tls" --argjson transport "$transport_json" '
@@ -620,30 +380,131 @@ parse_user_outbound() {
     '
 }
 
-user_protocol_name() {
-    case "$1" in
-        hysteria2) printf '%s' 'Hysteria2' ;;
-        tuic) printf '%s' 'TUIC' ;;
-        vless) printf '%s' 'VLESS + REALITY' ;;
-        anytls) printf '%s' 'AnyTLS + REALITY' ;;
-    esac
+pick_inbound() {
+    local mode="$1" rows id type port count tag n choice
+    local -a positions=() types=() ports=() tags=()
+    rows=$(jq -r --arg mode "$mode" '
+        .inbounds | to_entries[]
+        | select((.value.type=="shadowsocks" and $mode!="users") or
+            (((.value.users|type)=="array") and
+                (.value.type=="hysteria2" or .value.type=="tuic" or
+                 ((.value.type=="vless" or .value.type=="anytls") and .value.tls.reality.enabled==true))))
+        | [.key,.value.type,.value.listen_port,(if .value.type=="shadowsocks" then 1 else (.value.users|length) end),.value.tag // "-"] | @tsv
+    ' "$CONFIG_PATH") || return 1
+    [[ -n "$rows" ]] || { warn "暂无符合条件的入站"; return 1; }
+    while IFS=$'\t' read -r id type port count tag; do
+        positions+=("$id"); types+=("$type"); ports+=("$port"); tags+=("$tag")
+        printf '  %s) %s · %s · 端口 %s · %s 个账号\n' "${#positions[@]}" "$(user_protocol_name "$type")" "$tag" "$port" "$count"
+    done <<< "$rows"
+    printf '\n  0) 返回主菜单\n\n请选择入站：'
+    IFS= read -r choice || return 1
+    [[ "$choice" != 0 ]] || return 1
+    if [[ ! "$choice" =~ ^[1-9][0-9]{0,5}$ ]] || (( choice > ${#positions[@]} )); then warn "入站编号无效"; return 1; fi
+    n=$((choice-1))
+    IN_IDX=${positions[n]}; IN_TYPE=${types[n]}; IN_PORT=${ports[n]}; IN_TAG=${tags[n]}
 }
 
-# 用户凭据直接保存到 sing-box 入站的 users 数组。
-panel_heading() {
-    printf '\n  ────────────────────────────────────\n'
-    status_line 34 "  $1"
-    printf '  ────────────────────────────────────\n\n'
+list_inbound_users() {
+    jq -r --argjson i "$1" --arg q "$2" '
+        .inbounds[$i] as $in
+        | ("sb-inbound-exit:" + ($in.tag | @base64)) as $common
+        | (reduce .route.rules[]? as $r ({};
+            if $r == {inbound:[$in.tag],action:"route",outbound:$common}
+            then .shared = true
+            elif ($r.auth_user | type) == "array" and ($r.auth_user | length) == 1 then
+             $r.auth_user[0] as $n
+             | if ($n | type) == "string" and $r == {inbound:[$in.tag],auth_user:[$n],action:"route",outbound:("sb-user-exit:" + ([$in.tag, $n] | @base64))}
+               then .personal[$n] = true else . end
+            else . end
+          )) as $lookup
+        | $in.users | to_entries[]
+        | (.value.name // "") as $name
+        | select($name | ascii_downcase | contains($q|ascii_downcase))
+        | (if $in.type == "tuic" then ""
+           elif $lookup.personal[$name] then " · 独立出口"
+           elif $lookup.shared then " · 入站共享出口"
+           else " · 默认路由" end) as $status
+        | [.key, (if $name == "" then "未命名账号" else $name end) + $status] | @tsv
+    ' "$CONFIG_PATH"
 }
 
-panel_section() {
-    status_line 34 "  $1"
+account_list() {
+    local mode="$1" inbound="$IN_IDX" type="$IN_TYPE" port="$IN_PORT"
+    local title rows page=0 query="" choice item n total start end result
+    local -a matches=()
+    title="$(user_protocol_name "$type") · $IN_TAG"
+    if [[ "$type" == shadowsocks ]]; then show_link "$inbound" 0 || true; panel_pause; return 0; fi
+    while true; do
+        rows=$(list_inbound_users "$inbound" "$query") || return 1
+        matches=()
+        if [[ -n "$rows" ]]; then mapfile -t matches <<< "$rows"; fi
+        total=${#matches[@]}
+        if (( page * PAGE_SIZE >= total )); then page=0; fi
+        start=$((page * PAGE_SIZE))
+        end=$((start + PAGE_SIZE))
+        if (( end > total )); then end=$total; fi
+        panel_heading "$title"
+        printf '  端口 %s · %s 个匹配账号' "$port" "$total"
+        if [[ -n "$query" ]]; then printf ' · 筛选 %s' "$query"; fi
+        printf '\n\n'
+        if [[ "$mode" == links && "$total" == 1 && -z "$query" ]]; then
+            show_link "$inbound" 0 || true
+            panel_pause
+            return 0
+        fi
+        panel_section '编号   账号与出口'
+        for ((n=start;n<end;n++)); do
+            item=${matches[n]}
+            printf '  %3d) %s\n' "$((n+1))" "${item#*$'\t'}"
+        done
+        if (( !total )); then printf '  暂无匹配项\n'; fi
+        printf '\n'
+        if (( total > PAGE_SIZE )); then
+            printf '  P) 上一页    J) 下一页    %s/%s\n' "$((page+1))" "$(((total+PAGE_SIZE-1)/PAGE_SIZE))"
+        fi
+        printf '  F) 筛选用户（留空清除）\n'
+        if [[ "$mode" == users ]]; then
+            printf '  N) 新增用户（可批量）\n'
+            if [[ "$type" != tuic ]]; then printf '  A) 当前入站共享出口（直接回车）\n'; fi
+        fi
+        printf '\n  0) 返回入站列表\n\n请选择账号或操作：'
+        IFS= read -r choice || return 0
+        case "$choice" in
+            0) return 0 ;;
+            f|F) printf '输入用户名关键词：'; IFS= read -r query || return 0; page=0 ;;
+            p|P) if (( page > 0 )); then page=$((page-1)); fi ;;
+            j|J) if (( end < total )); then page=$((page+1)); fi ;;
+            n|N)
+                [[ "$mode" == users ]] || { warn "请选择账号编号"; continue; }
+                user_action "$inbound" "$type" "$port" 0 add || true
+                panel_pause ;;
+            a|A|"")
+                [[ "$mode" == users && "$type" != tuic ]] || { warn "请选择账号编号"; continue; }
+                shared_exit_menu "$inbound" "$type" "$port" "$title" || return 1 ;;
+            *)
+                if [[ ! "$choice" =~ ^[1-9][0-9]{0,6}$ ]] || (( choice <= start || choice > end )); then
+                    warn "请选择本页显示的编号"; continue
+                fi
+                item=${matches[choice-1]}
+                result=${item%%$'\t'*}
+                if [[ "$mode" == links ]]; then
+                    show_link "$inbound" "$result" || true
+                    panel_pause
+                else
+                    user_detail_menu "$inbound" "$type" "$port" "$result" "$title" || return 1
+                fi ;;
+        esac
+    done
 }
 
-panel_pause() {
-    local reply
-    printf '\n按回车返回…'
-    IFS= read -r reply || return 0
+accounts() {
+    local mode="$1" title="用户管理"
+    [[ "$mode" != links ]] || title="查看节点链接"
+    while true; do
+        panel_heading "$title / 选择入站"
+        pick_inbound "$mode" || return 0
+        account_list "$mode" || warn "请核对入站配置"
+    done
 }
 
 managed_exit_summary() {
@@ -704,7 +565,7 @@ user_detail_menu() {
         result=0
         user_action "$inbound" "$type" "$port" "$index" "$action" || result=$?
         if (( result == 10 )); then panel_pause; return 0; fi
-        if (( result != 0 )); then warn "用户操作未完成"; fi
+
         panel_pause
     done
 }
@@ -726,188 +587,100 @@ shared_exit_menu() {
             2) if [[ -z "$current" ]]; then warn "无效选项"; continue; fi; action=unbind_all ;;
             *) warn "无效选项"; continue ;;
         esac
-        user_action "$inbound" "$type" "$port" -1 "$action" || warn "出口操作未完成"
+        user_action "$inbound" "$type" "$port" -1 "$action" || true
         panel_pause
     done
 }
 
-inbound_user_menu() {
-    local inbound="$1" type="$2" port="$3" count choice title
-    title="用户管理 / $(user_protocol_name "$type")"
-    while true; do
-        count=$(jq -er --argjson i "$inbound" '.inbounds[$i].users | length' "$CONFIG_PATH") || return 1
-        panel_heading "$title"
-        printf '  端口 %s · %s 位用户\n\n' "$port" "$count"
-        panel_section '用户列表'
-        list_inbound_users "$inbound" || return 1
-        if (( count == 0 )); then printf '    暂无用户\n'; fi
-
-        printf '\n'
-        panel_section '入站操作'
-        printf '    N) 新增用户\n'
-        if [[ "$type" != tuic ]]; then printf '    A) 配置当前入站共享出口（回车快捷键）\n'; fi
-        printf '\n    0) 返回协议列表\n\n请选择用户编号或操作：'
-        IFS= read -r choice || return 0
-        case "$choice" in
-            0) return 0 ;;
-            n|N)
-                user_action "$inbound" "$type" "$port" "$count" add || warn "新增用户未完成"
-                panel_pause
-                ;;
-            a|A|"")
-                if [[ "$type" == tuic ]]; then warn "无效选项"; continue; fi
-                shared_exit_menu "$inbound" "$type" "$port" "$title" || warn "无法打开共享出口"
-                ;;
-            *)
-                if [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && (( choice <= count )); then
-                    user_detail_menu "$inbound" "$type" "$port" "$((choice - 1))" "$title" || warn "无法打开用户"
-                else
-                    warn "用户编号无效"
-                fi
-                ;;
-        esac
+new_accounts() {
+    local inbound="$1" type="$2" count="$3" line name flow="" uuid pass
+    local -a names
+    printf '用户名（1–32 位字母、数字、点、下划线或连字符）\n多个名字用空格隔开，留空取消：'
+    IFS= read -r line || return 0
+    read -r -a names <<< "$line"
+    (( ${#names[@]} )) || return 0
+    if [[ "$type" == vless ]]; then
+        flow=$(jq -r --argjson i "$inbound" '.inbounds[$i].users[0].flow // ""' "$TX/original.json") || return 1
+    fi
+    : > "$TX/accounts"
+    for name in "${names[@]}"; do
+        [[ "$name" =~ ^[a-zA-Z0-9._-]{1,32}$ ]] || { warn "用户名格式不正确，请重新输入"; return 1; }
+        uuid=""; pass=""
+        if [[ "$type" == vless || "$type" == tuic ]]; then uuid=$(rand_uuid) || return 1; fi
+        if [[ "$type" != vless ]]; then pass=$(openssl rand -hex 16) || return 1; fi
+        printf '%s\t%s\t%s\n' "$name" "$uuid" "$pass" >> "$TX/accounts" || return 1
     done
-}
-
-user_management() {
-    local rows inbound type port count choice
-    local -a options
-    command -v flock >/dev/null || { err "请先安装 flock 工具"; return 1; }
-    while true; do
-        rows=$(jq -r '
-            .inbounds | to_entries[]
-            | select(.value.users | type == "array")
-            | select(.value.type == "hysteria2" or .value.type == "tuic"
-                or ((.value.type == "vless" or .value.type == "anytls")
-                    and .value.tls.reality.enabled == true))
-            | [.key, .value.type, .value.listen_port, (.value.users | length)] | @tsv
-        ' "$CONFIG_PATH") || return 1
-        [[ -n "$rows" ]] || { warn "暂无支持用户管理的入站"; return 0; }
-
-        panel_heading '用户管理 / 选择入站协议'
-        options=()
-        while IFS=$'\t' read -r inbound type port count; do
-            options+=("$inbound $type $port")
-            printf '    %s) %s · 端口 %s · %s 位用户\n' "${#options[@]}" "$(user_protocol_name "$type")" "$port" "$count"
-        done <<< "$rows"
-        printf '\n    0) 返回主菜单\n\n请选择入站：'
-        IFS= read -r choice || return 0
-        [[ "$choice" == 0 ]] && return 0
-        if [[ ! "$choice" =~ ^[1-9][0-9]{0,5}$ ]] || (( choice > ${#options[@]} )); then
-            warn "无效选项"
-            continue
-        fi
-        read -r inbound type port <<< "${options[choice - 1]}"
-        inbound_user_menu "$inbound" "$type" "$port" || warn "无法打开入站用户列表"
-    done
-}
-
-list_inbound_users() {
-    local inbound="$1"
-    jq -r --argjson i "$inbound" '
-        . as $cfg | .inbounds[$i] as $in
-        | $in.users | to_entries[]
-        | (.value.name // "") as $name
-        | ("sb-user-exit:" + ([$in.tag, $name] | @base64)) as $tag
-        | (if $in.type == "tuic" then ""
-           elif any($cfg.route.rules[]?; . == {inbound:[$in.tag],auth_user:[$name],action:"route",outbound:$tag})
-           then " · 独立出口"
-           elif any($cfg.route.rules[]?; . == {inbound:[$in.tag],action:"route",outbound:("sb-inbound-exit:" + ($in.tag | @base64))})
-           then " · 入站共享出口"
-           else " · 默认路由" end) as $status
-        | "    \(.key + 1). \(if $name == "" then "未命名账号" else $name end)\($status)"
-    ' "$CONFIG_PATH"
+    jq -Rc --arg f "$flow" 'split("\t") | {name:.[0],uuid:.[1],password:.[2],flow:$f}
+        | with_entries(select(.value != "" and .value != null))' "$TX/accounts" > "$TX/data" || return 1
+    if ! jq -e --slurpfile data "$TX/data" --argjson i "$inbound" '
+        ($data|map(.name)) as $names
+        | ($names|length)==($names|unique|length) and
+          ((.inbounds[$i].users|map(.name)) as $used | ($names - $used | length)==($names|length))
+    ' "$TX/original.json" >/dev/null; then warn "用户名重复，整批均未添加"; return 1; fi
+    printf '\n  将添加 %s 个账号 · %s\n' "${#names[@]}" "${names[*]}"
+    confirm "确认一次应用全部账号？运行中的服务会重启" || return 0
+    jq -e --slurpfile data "$TX/data" --argjson i "$inbound" '.inbounds[$i].users += $data' \
+        "$TX/original.json" > "$TX/config.json" || return 1
+    apply_change || return 1
+    ok "已添加 ${#names[@]} 个账号，可在用户详情查看链接"
+    if (( ${#names[@]} == 1 )); then show_link "$inbound" "$count" || warn "可稍后查看新账号链接"; fi
 }
 
 user_action() (
     local inbound="$1" type="$2" port="$3" index="$4" action="$5"
-    local choice name pass="" uuid="" flow="" entry=null host count
-    local pending="" backup="" record label sni pub sid revision link generated_name=""
-    revision=$(sha256sum < "$CONFIG_PATH") || return 1
+    local name count link entry=null generated_name="" affected
+    if [[ "$action" == view ]]; then show_link "$inbound" "$index"; return; fi
+    begin_change || return 1
+    count=$(jq -er --argjson i "$inbound" --arg t "$type" --arg p "$port" '
+        .inbounds[$i] | select(.type==$t and (.listen_port|tostring)==$p) | .users|length
+    ' "$TX/original.json") || { err "入站已变化，请重新选择"; return 1; }
     case "$action" in
-        add)
-            printf '用户名（1–32 位英文字母、数字、点、下划线或连字符）：'
-            IFS= read -r name || return 0
-            [[ "$name" =~ ^[A-Za-z0-9._-]{1,32}$ ]] || { warn "用户名格式无效"; return 0; }
-            if jq -e --argjson i "$inbound" --arg n "$name" \
-                'any(.inbounds[$i].users[]; .name == $n)' "$CONFIG_PATH" >/dev/null; then
-                warn "该入站下已存在同名用户"
-                return 0
-            fi
-            case "$type" in
-                hysteria2|anytls) pass=$(openssl rand -hex 16) || return 1 ;;
-                tuic) uuid=$(rand_uuid) && pass=$(openssl rand -hex 16) || return 1 ;;
-                vless)
-                    uuid=$(rand_uuid) || return 1
-                    flow=$(jq -r --argjson i "$inbound" '.inbounds[$i].users[0].flow // ""' "$CONFIG_PATH") || return 1
-                    ;;
-            esac
-            entry=$(printf '%s\n' "$pass" "$uuid" | jq -cRn --arg n "$name" --arg f "$flow" '
-                [inputs] | {name:$n, password:.[0], uuid:.[1], flow:$f}
-                | with_entries(select(.value != ""))
-            ') || return 1
-            status_line 33 '确认' "添加 $name 会重启 sing-box。"
-            printf '\n继续添加？[y/N]：'
-            IFS= read -r choice || return 0
-            [[ "$choice" =~ ^[Yy]$ ]] || return 0
-            ;;
+        add) new_accounts "$inbound" "$type" "$count"; return ;;
         delete)
-            count=$(jq -er --argjson i "$inbound" '.inbounds[$i].users | length' "$CONFIG_PATH") || return 1
             if (( count <= 1 )); then warn "每个入站至少保留一个用户"; return 0; fi
             name=$(jq -er --argjson i "$inbound" --argjson j "$index" '
                 .inbounds[$i].users[$j] | select(. != null) | .name // "未命名账号"
-            ' "$CONFIG_PATH") || return 1
-            status_line 31 '删除用户' "「$name」的链接将失效，服务将重启。"
-            printf '\n确认删除？[y/N]：'
-            IFS= read -r choice || return 0
-            [[ "$choice" =~ ^[Yy]$ ]] || return 0
-            ;;
+            ' "$TX/original.json") || return 1
+            status_line 31 '删除用户' "「$name」的链接将失效，运行中的服务会重启。"
+            confirm "确认删除？" || return 0 ;;
         bind|bind_all)
-            printf '\n粘贴 vless:// 或 ss:// 链接（留空取消）：'
-            IFS= read -r link || return 0
-            [[ -n "$link" ]] || return 0
-            if ! entry=$(parse_user_outbound "$link" 2>/dev/null); then
-                warn "链接格式无效，或传输方式、加密参数暂不支持"
-                return 1
-            fi
+            while true; do
+                printf '\n粘贴 vless:// 或 ss:// 链接（留空取消）：'
+                IFS= read -r link || return 0
+                [[ -n "$link" ]] || return 0
+                if entry=$(parse_user_outbound "$link" 2>"$TX/reason"); then break; fi
+                if [[ -s "$TX/reason" ]]; then cat "$TX/reason" >&2
+                else warn "请检查协议、账号、地址和端口，或留空取消"; fi
+            done
             unset link
+            printf '\n'
+            jq -r '"  新出口        \(.type) · \(.server):\(.server_port)"' <<< "$entry"
             if [[ "$action" == bind ]]; then
                 name=$(jq -er --argjson i "$inbound" --argjson j "$index" '
                     .inbounds[$i].users[$j] | select(. != null) | .name // ""
-                ' "$CONFIG_PATH") || return 1
+                ' "$TX/original.json") || return 1
                 if [[ -z "$name" ]]; then
                     generated_name=$(rand_uuid) || return 1
                     generated_name="sb-user-$generated_name"
                 fi
+                printf '  影响账号      %s\n' "${name:-$generated_name}"
             else
-                warn "当前入站的所有用户将共用新出口，已有个人出口绑定会被删除。"
+                affected=$(jq -r --argjson i "$inbound" '
+                    .inbounds[$i].tag as $t
+                    | [.route.rules[]? | select((.auth_user|type)=="array") | .auth_user[0] as $n
+                       | select(. == {inbound:[$t],auth_user:[$n],action:"route",outbound:("sb-user-exit:"+([$t,$n]|@base64))})]
+                    | length' "$TX/original.json") || return 1
+                printf '  影响范围      当前入站 · %s · 端口 %s · 全部 %s 个账号\n' "$type" "$port" "$count"
+                warn "将清除该入站的 $affected 个个人绑定，其他入站不受影响"
             fi
-            status_line 33 '确认' '应用出口需要重启 sing-box。'
-            printf '\n确认应用？[y/N]：'
-            IFS= read -r choice || return 0
-            [[ "$choice" =~ ^[Yy]$ ]] || return 0
-            ;;
+            confirm "确认应用出口？运行中的服务会重启" || return 0 ;;
         unbind|unbind_all)
-            status_line 33 '确认' '移除当前出口绑定会重启 sing-box。'
-            printf '\n确认移除？[y/N]：'
-            IFS= read -r choice || return 0
-            [[ "$choice" =~ ^[Yy]$ ]] || return 0
-            ;;
-        view) ;;
+            confirm "确认移除此绑定？运行中的服务会重启" || return 0 ;;
         *) return 1 ;;
     esac
-
-    if [[ "$action" != view ]]; then
-        pending=$(mktemp "${CONFIG_PATH%/*}/.users-new.XXXXXXXX.json") || return 1
-        trap 'rm -f -- "$pending" "$backup"' EXIT
-        backup=$(mktemp "${CONFIG_PATH%/*}/.users-old.XXXXXXXX.json") || return 1
-        cat "$CONFIG_PATH" > "$backup" || return 1
-        if [[ "$(sha256sum < "$backup")" != "$revision" ]]; then
-            err "配置刚刚被修改，请重试"
-            return 1
-        fi
-        jq -e --argjson i "$inbound" --argjson j "$index" --slurpfile data <(printf '%s\n' "$entry") \
-            --arg generated_name "$generated_name" --arg op "$action" '
+    printf '%s\n' "$entry" > "$TX/data" || return 1
+    jq -e --argjson i "$inbound" --argjson j "$index" --slurpfile data "$TX/data" \
+        --arg generated_name "$generated_name" --arg op "$action" '
             def route_for($in; $name; $tag):
                 {inbound:[$in],auth_user:[$name],action:"route",outbound:$tag};
             def remove_binding($rule):
@@ -927,8 +700,7 @@ user_action() (
                       end
                     | .outbounds[-1].domain_resolver = "sb-user-exit-dns"
                 end;
-            if $op == "add" then .inbounds[$i].users += $data
-            elif $op == "bind_all" or $op == "unbind_all" then
+            if $op == "bind_all" or $op == "unbind_all" then
                 .inbounds[$i].tag as $in
                 | if ($in // "") == "" or ([.inbounds[] | select(.tag == $in)] | length) != 1
                   then error("入站标签无效或重复") else . end
@@ -940,7 +712,11 @@ user_action() (
                       [.route.rules[]? | select((.auth_user | type) == "array" and (.auth_user | length) == 1)
                           | .auth_user[0] as $name
                           | select(. == route_for($in; $name; ("sb-user-exit:" + ([$in, $name] | @base64))))] as $personal
-                      | reduce $personal[] as $rule (. ; remove_binding($rule))
+                      | (reduce $personal[] as $rule ({}; .[$rule.outbound] = $rule)) as $managed
+                      | if ($managed | length) == 0 then . else
+                          .route.rules |= map(select((.outbound | type) != "string" or $managed[.outbound] != .))
+                          | .outbounds |= map(select((.tag | type) != "string" or $managed[.tag] == null))
+                        end
                       | if any(.outbounds[]?; .tag == $tag) then error("出口标签已被占用") else . end
                       | .outbounds += [$data[0] + {tag:$tag}]
                       | .route.rules = ([$shared] + (.route.rules // []))
@@ -966,948 +742,506 @@ user_action() (
                       | add_domain_resolver($data[0])
                   else . end
             end
-        ' "$backup" > "$pending" || return 1
-        if ! sing-box check -c "$pending" >/dev/null 2>&1; then
-            err "新配置校验失败，请核对协议参数和 sing-box 版本。原配置已保留。"
-            return 1
-        fi
-        if ! cmp -s "$backup" "$CONFIG_PATH"; then err "配置刚刚被修改，请重试"; return 1; fi
-        mv -f "$pending" "$CONFIG_PATH" || return 1
-        if ! (service_restart && sleep 1 && service_status >/dev/null 2>&1); then
-            err "服务异常，正在恢复原配置"
-            if ! mv -f "$backup" "$CONFIG_PATH"; then
-                trap - EXIT
-                err "无法恢复原配置，备份位于 $backup"
-                return 1
-            fi
-            service_restart || err "原配置已恢复，请检查服务状态"
-            return 1
-        fi
-        case "$action" in
-            delete) status_line 32 '[成功]' "已删除用户 $name"; return 10 ;;
-            add) status_line 32 '[成功]' "已新增用户 $name" ;;
-            *) status_line 32 '[成功]' "用户出口已更新"; return 0 ;;
-        esac
-    fi
-
-    read_config || return 1
-    host="${CUSTOM_IP:-}"
-    if [[ -z "$host" ]]; then host=$(get_public_ip) || return 1; fi
-    if [[ "$host" == *:* && "$host" != \[*\] ]]; then host="[$host]"; fi
-    record=$(jq -ce --argjson i "$inbound" --argjson j "$index" '
-        .inbounds[$i] | {tls, user: .users[$j]} | select(.user != null)
-    ' "$CONFIG_PATH") || return 1
-    label=$(jq -r '(.user.name // "现有账号") | @uri' <<< "$record")
-    pass=$(jq -r '(.user.password // "") | @uri' <<< "$record")
-    uuid=$(jq -r '.user.uuid // ""' <<< "$record")
-    sni=$(jq -r '(.tls.server_name // .tls.reality.handshake.server // "www.bing.com") | @uri' <<< "$record")
-    case "$type" in
-        hysteria2)
-            printf '\nhy2://%s@%s:%s/?sni=%s&alpn=h3&insecure=1#%s\n' "$pass" "$host" "$port" "$sni" "$label"
-            ;;
-        tuic)
-            printf '\ntuic://%s:%s@%s:%s/?congestion_control=bbr&alpn=h3&sni=%s&insecure=1#%s\n' "$uuid" "$pass" "$host" "$port" "$sni" "$label"
-            ;;
-        vless|anytls)
-            pub="${REALITY_PUB:-}"
-            [[ -n "$pub" ]] || { err "找不到现有 Reality 公钥"; return 1; }
-            sid=$(jq -r '.tls.reality.short_id[0] // ""' <<< "$record")
-            if [[ "$type" == vless ]]; then
-                flow=$(jq -r '(.user.flow // "") | @uri' <<< "$record")
-                printf '\nvless://%s@%s:%s?encryption=none&flow=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s#%s\n' "$uuid" "$host" "$port" "$flow" "$sni" "$pub" "$sid" "$label"
-            else
-                printf '\nanytls://%s@%s:%s/?security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s#%s\n' "$pass" "$host" "$port" "$sni" "$pub" "$sid" "$label"
-            fi
-            ;;
-    esac
+    ' "$TX/original.json" > "$TX/config.json" || return 1
+    apply_change || return 1
+    if [[ "$action" == delete ]]; then ok "已删除用户 $name"; return 10; fi
+    ok "出口设置已更新"
 )
 
-# 动态生成菜单
-show_menu() {
-    read_config 2>/dev/null || true
-    
-    panel_heading 'Sing-box 管理面板'
-    panel_section '用户与节点'
-    printf '    %s\n' '1) 查看协议链接' '2) 用户管理'
-    printf '\n'
-    panel_section '配置与端口'
-    printf '    %s\n' '3) 查看配置文件路径' '4) 编辑配置文件'
-
-    # 构建协议重置选项映射
-    declare -g -A MENU_MAP=()
-    local option=5
-    
-    if [ "${ENABLE_SS:-false}" = "true" ]; then
-        printf '    %s\n' "$option) 重置 SS 端口"
-        MENU_MAP[$option]="reset_ss"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_HY2:-false}" = "true" ]; then
-        printf '    %s\n' "$option) 重置 HY2 端口"
-        MENU_MAP[$option]="reset_hy2"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_TUIC:-false}" = "true" ]; then
-        printf '    %s\n' "$option) 重置 TUIC 端口"
-        MENU_MAP[$option]="reset_tuic"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_REALITY:-false}" = "true" ]; then
-        printf '    %s\n' "$option) 重置 Vless Reality 端口"
-        MENU_MAP[$option]="reset_reality"
-        option=$((option + 1))
-    fi
-    
-    if [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
-        printf '    %s\n' "$option) 重置 AnyTLS Reality 端口"
-        MENU_MAP[$option]="reset_anytls"
-        option=$((option + 1))
-    fi
-
-    printf '\n'
-    panel_section '服务管理'
-    MENU_MAP[$option]="start"
-    printf '    %s\n' "$option) 启动服务"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="stop"
-    printf '    %s\n' "$option) 停止服务"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="restart"
-    printf '    %s\n' "$option) 重启服务"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="status"
-    printf '    %s\n' "$option) 查看状态"
-    option=$((option + 1))
-    
-    printf '\n'
-    panel_section '维护'
-    MENU_MAP[$option]="update"
-    printf '    %s\n' "$option) 更新 sing-box"
-    option=$((option + 1))
-    
-    MENU_MAP[$option]="uninstall"
-    status_line 31 "    $option)" "卸载 sing-box"
-    
-    printf '\n    0) 退出\n\n'
-}
-
-# 主循环
-while true; do
-    show_menu
-    printf '请选择操作 [0 退出]：'
-    IFS= read -r opt || exit 0
-    
-    # 处理退出
-    if [[ ! "$opt" =~ ^[0-9]{1,3}$ ]]; then warn "无效选项"; continue; fi
-    if [ "$opt" = "0" ]; then
-        exit 0
-    fi
-    
-    # 处理固定选项
-    case "$opt" in
-        1) action_view_uri ;;
-        2) user_management || warn "无法打开用户管理" ;;
-        3) action_view_config ;;
-        4) action_edit_config ;;
-        *)
-            # 处理动态选项
-            action="${MENU_MAP[$opt]:-}"
-            case "$action" in
-                reset_ss) action_reset_ss ;;
-                reset_hy2) action_reset_hy2 ;;
-                reset_tuic) action_reset_tuic ;;
-                reset_reality) action_reset_reality ;;
-                reset_anytls) action_reset_anytls ;;
-                start) service_start && status_line 32 "[成功]" "已启动" ;;
-                stop) service_stop && status_line 32 "[成功]" "已停止" ;;
-                restart) service_restart && status_line 32 "[成功]" "已重启" ;;
-                status) service_status ;;
-                update) action_update ;;
-                uninstall) action_uninstall; exit 0 ;;
-                *) warn "无效选项: $opt" ;;
-            esac
-            ;;
-    esac
-    
-    echo ""
-done
-SB_SCRIPT
-    then
-        rm -f "$temporary"
-        return 1
-    fi
-    if ! bash -n "$temporary" || ! chmod 755 "$temporary" || ! mv -f "$temporary" "$sb_path"; then
-        rm -f "$temporary"
-        return 1
-    fi
-    ln -sf "$sb_path" /usr/bin/sb || return 1
-    ok "管理面板已安装：$sb_path"
-}
-
-if [[ "${1:-}" == --update-panel ]]; then
-    check_root
-    if [[ ! -f /etc/sing-box/config.json ]]; then err "未找到现有 sing-box 配置"; exit 1; fi
-    install_sb
-    exit 0
-fi
-
-printf '\n  Sing-box 安装向导\n  ────────────────────────────────────\n'
-step 1 "检查运行环境"
-detect_os
-check_root
-ok "${OS_ID:-unknown} · $(uname -m) · root"
-
-# -----------------------
-# 安装依赖
-install_deps() {
-    info "安装系统依赖..."
-    
-    case "$OS" in
-        alpine)
-            apk update || { err "apk update 失败"; return 1; }
-            apk add --no-cache bash curl ca-certificates openssl openrc jq flock || {
-                err "依赖安装失败"
-                return 1
-            }
-            ;;
-        debian)
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -y || { err "apt update 失败"; return 1; }
-            apt-get install -y curl ca-certificates openssl jq util-linux || {
-                err "依赖安装失败"
-                return 1
-            }
-            ;;
-        redhat)
-            yum install -y curl ca-certificates openssl jq util-linux || {
-                err "依赖安装失败"
-                return 1
-            }
-            ;;
-        *)
-            warn "未识别的系统类型,尝试继续..."
-            ;;
-    esac
-    
-    info "依赖安装完成"
-}
-
-
-# -----------------------
-# 工具函数
-# 生成随机端口
-rand_port() {
+change_port() (
     local port
-    port=$(shuf -i 10000-60000 -n 1 2>/dev/null) || port=$((RANDOM % 50001 + 10000))
-    echo "$port"
-}
-
-# 生成随机密码
-rand_pass() {
-    local pass
-    pass=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r') || pass=$(head -c 16 /dev/urandom | base64 2>/dev/null | tr -d '\n\r')
-    echo "$pass"
-}
-
-# 生成UUID
-rand_uuid() {
-    local uuid
-    if [ -f /proc/sys/kernel/random/uuid ]; then
-        uuid=$(cat /proc/sys/kernel/random/uuid)
-    else
-        uuid=$(openssl rand -hex 16 | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1\2\3\4-\5\6-\7\8-\9\10-\11\12\13\14\15\16/')
-    fi
-    echo "$uuid"
-}
-
-# -----------------------
-# 配置节点名称后缀
-step 2 "选择并确认安装配置"
-echo "请输入节点名称（留空使用默认名称）"
-read -r user_name
-if [[ -n "$user_name" ]]; then
-    suffix="-${user_name}"
-else
-    suffix=""
-fi
-
-# -----------------------
-# 选择要部署的协议
-select_protocols() {
-    info "=== 选择要部署的协议 ==="
-    echo "1) Shadowsocks (SS)"
-    echo "2) Hysteria2 (HY2)"
-    echo "3) TUIC"
-    echo "4) VLESS Reality"
-    echo "5) AnyTLS Reality"
-    echo ""
-    echo "请输入要部署的协议编号(多个用空格分隔,如: 1 2 4):"
-    read -r protocol_input
-    
-    # 使用全局变量
-    ENABLE_SS=false
-    ENABLE_HY2=false
-    ENABLE_TUIC=false
-    ENABLE_REALITY=false
-    ENABLE_ANYTLS=false
-    
-    for num in $protocol_input; do
-        case "$num" in
-            1) ENABLE_SS=true ;;
-            2) ENABLE_HY2=true ;;
-            3) ENABLE_TUIC=true ;;
-            4) ENABLE_REALITY=true ;;
-            5) ENABLE_ANYTLS=true ;;
-            *) warn "无效选项: $num" ;;
-        esac
+    panel_heading "修改入站端口"
+    pick_inbound ports || return 0
+    begin_change || return 1
+    printf '\n  %s · %s · 当前端口 %s\n\n' "$IN_TAG" "$(networks "$IN_TYPE")" "$IN_PORT"
+    while true; do
+        printf '新端口（1–65535，回车保持不变）：'
+        IFS= read -r port || return 0
+        if [[ -z "$port" || "$port" == "$IN_PORT" ]]; then info "端口未变化"; return 0; fi
+        valid_port "$port" || { warn "请输入 1–65535 的整数"; continue; }
+        if ! port_free "$IN_TYPE" "$port" || ! jq -e --argjson i "$IN_IDX" --argjson p "$port" '
+            def nets: if .type=="shadowsocks" then ["tcp","udp"]
+                elif .type=="hysteria2" or .type=="tuic" then ["udp"] else ["tcp"] end;
+            (.inbounds[$i]|nets) as $wanted
+            | all(.inbounds[]; .listen_port!=$p or ((nets-$wanted|length)==(nets|length)))
+        ' "$TX/original.json" >/dev/null; then
+            warn "该端口与现有监听或其他入站冲突，请重新选择"
+            continue
+        fi
+        break
     done
-    
-    if ! $ENABLE_SS && ! $ENABLE_HY2 && ! $ENABLE_TUIC && ! $ENABLE_REALITY && ! $ENABLE_ANYTLS; then
-        err "未选择任何协议,退出安装"
-        exit 1
-    fi
-    
-    
-    info "已选择协议:"
-    $ENABLE_SS && echo "  - Shadowsocks"
-    $ENABLE_HY2 && echo "  - Hysteria2"
-    $ENABLE_TUIC && echo "  - TUIC"
-    $ENABLE_REALITY && echo "  - VLESS Reality"
-    $ENABLE_ANYTLS && echo "  - AnyTLS Reality"
-    
-    # 导出为全局变量（确保后续脚本可以访问）
-    export ENABLE_SS
-    export ENABLE_HY2
-    export ENABLE_TUIC
-    export ENABLE_REALITY
-    export ENABLE_ANYTLS
+    jq -e --argjson i "$IN_IDX" --arg tag "$IN_TAG" --arg t "$IN_TYPE" --arg old "$IN_PORT" --argjson p "$port" '
+        select((.inbounds[$i] | (.tag // "-")==$tag and .type==$t and (.listen_port|tostring)==$old))
+        | .inbounds[$i].listen_port=$p
+    ' "$TX/original.json" > "$TX/config.json" || { err "入站已变化，请重新选择"; return 1; }
+    confirm "仅调整 $IN_TAG · $IN_PORT → $port，需同步更新客户端，确认应用？" || return 0
+    apply_change || return 1
+    ok "端口已更新，请在「查看节点链接」获取新链接"
+)
+
+valid_host() {
+    [[ -z "$1" || "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ || "$1" =~ ^[0-9A-Fa-f]*:[0-9A-Fa-f:]+$ || "$1" =~ ^\[[0-9A-Fa-f:]+\]$ ]]
 }
 
-select_protocols
-
-# -----------------------
-# 选择SS加密方式（新增）
-select_ss_method() {
-    if ! $ENABLE_SS; then
-        SS_METHOD="2022-blake3-aes-128-gcm"
-        return 0
-    fi
-    
-    info "=== 选择 Shadowsocks 加密方式 ==="
-    echo "1) 2022-blake3-aes-128-gcm (推荐)"
-    echo "2) aes-128-gcm"
-    echo ""
-    echo "请输入选择(默认为 1):"
-    read -r ss_method_choice
-    
-    case "${ss_method_choice:-1}" in
-        1) SS_METHOD="2022-blake3-aes-128-gcm" ;;
-        2) SS_METHOD="aes-128-gcm" ;;
-        *) 
-            warn "无效选择，使用默认方式: 2022-blake3-aes-128-gcm"
-            SS_METHOD="2022-blake3-aes-128-gcm"
-            ;;
+change_setting() (
+    local editor level host
+    begin_change || return 1
+    case "$1" in
+        edit)
+            editor=${EDITOR:-}
+            if [[ -z "$editor" ]]; then editor=$(command -v nano || command -v vi) || { err "请安装 nano 或 vi"; return 1; }; fi
+            "$editor" "$TX/config.json" || { warn "编辑已取消"; return 1; }
+            if cmp -s "$TX/config.json" "$TX/original.json"; then info "配置未改变"; return 0; fi
+            confirm "校验并应用编辑结果？运行中的服务会重启" || return 0 ;;
+        logs)
+            printf '\n  1) warn · 日常运行\n  2) info · 连接排查\n\n  0) 返回\n\n选择日志级别：'
+            IFS= read -r level || return 0
+            case "$level" in 1) level=warn ;; 2) level=info ;; 0) return 0 ;; *) warn "无效选择"; return 0 ;; esac
+            jq --arg l "$level" '.log.level=$l' "$TX/original.json" > "$TX/config.json" || return 1
+            confirm "应用 $level 级别？运行中的服务会重启" || return 0 ;;
+        address)
+            read_meta || return 1
+            printf '\n当前连接地址  %s\n新地址（回车恢复自动检测）：' "${CUSTOM_IP:-自动检测}"
+            IFS= read -r host || return 0
+            valid_host "$host" || { err "请输入 IP 或域名，不含协议及端口"; return 1; }
+            CUSTOM_IP=$host
+            write_meta "$TX/meta" && mv -f "$TX/meta" "$META" || return 1
+            ok "连接地址已保存，服务无需重启"
+            return 0 ;;
     esac
-    
-    info "已选择加密方式: $SS_METHOD"
-    export SS_METHOD
+    apply_change
+)
+
+config_menu() {
+    local choice
+    while true; do
+        panel_heading "配置文件"
+        printf '  当前配置    %s\n  最近备份    %s\n\n' "$CONFIG_PATH" "$CONFIG_PATH.bak"
+        printf '  1) 校验配置\n  2) 编辑配置副本\n  3) 设置连接地址\n\n  0) 返回\n\n请选择：'
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1) if sing-box check -c "$CONFIG_PATH"; then ok "校验通过"; else err "校验失败"; fi ;;
+            2) change_setting edit || true ;;
+            3) change_setting address || true; DETECTED_IP="" ;;
+            0) return 0 ;;
+            *) warn "无效选择"; continue ;;
+        esac
+        panel_pause
+    done
 }
 
-select_ss_method
-
-# -----------------------
-# 在获取公网 IP 之前，询问连接ip和sni配置
-echo ""
-echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
-read -r CUSTOM_IP
-CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
-
-# 如果用户选择了 Reality 协议，询问 server_name(SNI)
-REALITY_SNI=""
-if $ENABLE_REALITY || $ENABLE_ANYTLS; then
-    echo ""
-    echo "请输入 Reality 的 SNI(留空默认 addons.mozilla.org):"
-    read -r REALITY_SNI
-    REALITY_SNI="$(echo "${REALITY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
-else
-    # 也设默认，方便后续统一处理（若未选 reality，也写入缓存以便 sb 读取）
-    REALITY_SNI="addons.mozilla.org"
-fi
-
-
-# -----------------------
-# 生成随机端口
-rand_port() {
-    shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50001 + 10000))
+service_menu() {
+    local choice
+    while true; do
+        panel_heading "服务与日志"
+        printf '  1) 查看状态\n  2) 启动服务\n  3) 停止服务\n  4) 重启服务\n\n  5) 最近日志\n  6) 日志级别\n\n  0) 返回\n\n请选择：'
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1) service_cmd status || warn "服务未运行或状态异常" ;;
+            2) if sing-box check -c "$CONFIG_PATH" && service_cmd start && sleep 2 && running; then ok "已启动"; else err "启动失败"; fi ;;
+            3) if confirm "停止服务会中断连接，继续？"; then if service_cmd stop; then ok "已停止"; else err "停止失败"; fi; fi ;;
+            4) if sing-box check -c "$CONFIG_PATH" && restart_checked; then ok "已重启"; else err "重启失败"; fi ;;
+            5) if [[ "$OS" == alpine ]]; then tail -n 40 /var/log/sing-box.{log,err} || true
+               else journalctl -u sing-box -n 60 --no-pager || true; fi ;;
+            6) change_setting logs || true ;;
+            0) return 0 ;;
+            *) warn "无效选择"; continue ;;
+        esac
+        panel_pause
+    done
 }
 
-# 生成随机密码
-rand_pass() {
-    openssl rand -base64 16 | tr -d '\n\r' || head -c 16 /dev/urandom | base64 | tr -d '\n\r'
+install_core() (
+    local tmp
+    umask 022
+    if [[ "$OS" == alpine ]]; then
+        apk add --no-cache --upgrade --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box
+    else
+        tmp=$(mktemp -d) || return 1
+        trap 'rm -rf -- "$tmp"' EXIT
+        curl -fsSL --retry 2 --max-time 90 https://sing-box.app/install.sh -o "$tmp/install" &&
+            [[ -s "$tmp/install" ]] && bash -n "$tmp/install" && bash "$tmp/install"
+    fi
+)
+
+version() {
+    local output
+    output=$(sing-box version) || return 1
+    printf '%s\n' "${output%%$'\n'*}"
 }
 
-# 生成UUID
-rand_uuid() {
-    cat /proc/sys/kernel/random/uuid
-}
-
-# -----------------------
-# 配置端口和密码
-get_config() {
-    
-    if $ENABLE_SS; then
-        printf '\n  %s\n' "Shadowsocks (SS)"
-        if [ -n "${SINGBOX_PORT_SS:-}" ]; then
-            PORT_SS="$SINGBOX_PORT_SS"
-        else
-            read -p "请输入 SS 端口(留空则随机 10000-60000): " USER_PORT_SS
-            PORT_SS="${USER_PORT_SS:-$(rand_port)}"
-        fi
-    fi
-
-    if $ENABLE_HY2; then
-        printf '\n  %s\n' "Hysteria2 (HY2)"
-        if [ -n "${SINGBOX_PORT_HY2:-}" ]; then
-            PORT_HY2="$SINGBOX_PORT_HY2"
-        else
-            read -p "请输入 HY2 端口(留空则随机 10000-60000): " USER_PORT_HY2
-            PORT_HY2="${USER_PORT_HY2:-$(rand_port)}"
-        fi
-    fi
-
-    if $ENABLE_TUIC; then
-        printf '\n  %s\n' "TUIC"
-        if [ -n "${SINGBOX_PORT_TUIC:-}" ]; then
-            PORT_TUIC="$SINGBOX_PORT_TUIC"
-        else
-            read -p "请输入 TUIC 端口(留空则随机 10000-60000): " USER_PORT_TUIC
-            PORT_TUIC="${USER_PORT_TUIC:-$(rand_port)}"
-        fi
-    fi
-
-    if $ENABLE_REALITY; then
-        printf '\n  %s\n' "VLESS Reality"
-        if [ -n "${SINGBOX_PORT_REALITY:-}" ]; then
-            PORT_REALITY="$SINGBOX_PORT_REALITY"
-        else
-            read -p "请输入 VLESS Reality 端口(留空则随机 10000-60000): " USER_PORT_REALITY
-            PORT_REALITY="${USER_PORT_REALITY:-$(rand_port)}"
-        fi
-    fi
-    
-    if $ENABLE_ANYTLS; then
-        printf '\n  %s\n' "AnyTLS Reality"
-        if [ -n "${SINGBOX_PORT_ANYTLS:-}" ]; then
-            PORT_ANYTLS="$SINGBOX_PORT_ANYTLS"
-        else
-            read -p "请输入 AnyTLS Reality 端口(留空则随机 10000-60000): " USER_PORT_ANYTLS
-            PORT_ANYTLS="${USER_PORT_ANYTLS:-$(rand_port)}"
-        fi
-    fi
-}
-
-get_config
-
-printf '\n  安装配置\n'
-field '连接地址' "${CUSTOM_IP:-安装后自动检测公网 IPv4}"
-field '节点名称' "${user_name:-默认名称}"
-show_protocol_ports
-if $ENABLE_SS; then field 'SS 加密' "$SS_METHOD"; fi
-if $ENABLE_REALITY || $ENABLE_ANYTLS; then field 'Reality SNI' "$REALITY_SNI"; fi
-if [[ -f /etc/sing-box/config.json ]]; then
-    warn "现有配置将由通过校验的新配置替换，随后会重启服务。"
-fi
-printf '\n继续安装？[y/N] '
-if ! IFS= read -r confirm || [[ ! "$confirm" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then
-    info "已取消安装"
-    exit 0
-fi
-
-# -----------------------
-# 安装 sing-box
-install_singbox() {
-
-    if command -v sing-box >/dev/null 2>&1; then
-        CURRENT_VERSION=$(sing-box version 2>/dev/null | head -1 || echo "unknown")
-        warn "检测到已安装 sing-box: $CURRENT_VERSION"
-        printf '是否重新安装？[y/N] '
-        IFS= read -r REINSTALL || return 1
-        if [[ ! "$REINSTALL" =~ ^[Yy]$ ]]; then
-            info "跳过 sing-box 安装"
+update_core() (
+    local before after active=false save
+    before=$(version) || return 1
+    confirm "当前 $before，确认更新核心？运行中的服务可能会中断" || return 0
+    running && active=true
+    save=$(mktemp -d "$BASE/.core-backup.XXXXXX") || return 1
+    cp "$(command -v sing-box)" "$save/sing-box" && cp "$CONFIG_PATH" "$save/config.json" || return 1
+    info "更新前备份位于 $save"
+    if install_core && after=$(version) && sing-box check -c "$CONFIG_PATH"; then
+        if $active; then
+            if restart_checked; then ok "$after · 服务运行中"; rm -rf -- "$save"; return 0; fi
+        elif ! running || service_cmd stop; then
+            ok "$after · 服务保持停止"
+            rm -rf -- "$save"
             return 0
         fi
     fi
+    err "更新未通过检查，请用包管理器恢复 $before。旧核心及配置保留在 $save"
+    return 1
+)
 
+update_menu() {
+    local choice tmp
+    panel_heading "版本与更新"
+    version || warn "核心版本不可用"
+    printf '\n  1) 仅更新管理面板（不重启）\n  2) 更新 sing-box 核心\n\n  0) 返回\n\n请选择：'
+    IFS= read -r choice || return 0
+    case "$choice" in
+        1)
+            tmp=$(mktemp) || return 1
+            if curl -fsSL --retry 2 --max-time 90 "$URL" -o "$tmp" && [[ -s "$tmp" ]] && bash -n "$tmp"; then
+                exec 9>&-
+                if bash "$tmp" --update-panel; then
+                    rm -f "$tmp"
+                    exec "$PANEL"
+                fi
+                lock_panel || exit 1
+            fi
+            rm -f "$tmp"
+            err "面板升级未完成" ;;
+        2) update_core || true ;;
+        0) return 0 ;;
+        *) warn "无效选择" ;;
+    esac
+    panel_pause
+}
+
+uninstall() {
+    status_line 31 '警告' '将移除 sing-box、所有账号、出口、配置和管理面板。'
+    confirm "确认卸载？" || return 0
+    if running; then service_cmd stop || { err "停止失败，已取消卸载"; return 1; }; fi
     case "$OS" in
         alpine)
-            info "使用 Edge 仓库安装 sing-box"
-            apk update >> "$install_log" 2>&1 || { err "apk update 失败"; return 1; }
-            apk add --repository=http://dl-cdn.alpinelinux.org/alpine/edge/community sing-box >> "$install_log" 2>&1 || {
-                err "sing-box 安装失败"
-                return 1
-            }
-            ;;
+            rc-update del sing-box default || true
+            apk del sing-box || return 1
+            rm -f /etc/init.d/sing-box ;;
         debian|redhat)
-            local installer
-            installer=$(mktemp) || return 1
-            if ! { curl -fsSL https://sing-box.app/install.sh -o "$installer" && bash "$installer"; } >> "$install_log" 2>&1; then
-                rm -f "$installer"
-                err "sing-box 安装失败"
-                return 1
-            fi
-            rm -f "$installer"
-            ;;
-        *)
-            err "未支持的系统,无法安装 sing-box"
-            return 1
-            ;;
+            systemctl disable sing-box || true
+            if [[ "$OS" == debian ]]; then apt-get purge -y sing-box || return 1
+            else yum remove -y sing-box || return 1; fi
+            rm -f /etc/systemd/system/sing-box.service
+            systemctl daemon-reload || return 1 ;;
+        *) err "未知系统，请使用系统包管理器卸载"; return 1 ;;
     esac
-
-    if ! command -v sing-box >/dev/null 2>&1; then
-        err "sing-box 安装后未找到可执行文件"
-        return 1
-    fi
-
-    INSTALLED_VERSION=$(sing-box version 2>/dev/null | head -1 || echo "unknown")
-    ok "sing-box 已安装：$INSTALLED_VERSION"
+    rm -rf -- /etc/sing-box || return 1
+    rm -f "$PANEL" /root/node_names.txt /etc/logrotate.d/sb-managed /var/log/sing-box.log /var/log/sing-box.err
+    if [[ -L /usr/bin/sb && "$(readlink /usr/bin/sb)" == "$PANEL" ]]; then rm -f /usr/bin/sb; fi
+    ok "卸载完成，重建前的独立备份仍保留在 /var/backups/sing-box"
+    exit 0
 }
 
-step 3 "安装系统依赖和 sing-box"
-install_log=$(mktemp /var/log/sing-box-install.XXXXXXXX.log)
-info "安装系统依赖，详细输出写入 $install_log"
-if ! install_deps >> "$install_log" 2>&1; then
-    err "依赖安装失败。日志：$install_log"
-    tail -n 15 "$install_log" >&2
-    exit 1
-fi
-ok "系统依赖就绪"
-if ! install_singbox; then
-    err "sing-box 安装失败。日志：$install_log"
-    tail -n 15 "$install_log" >&2
-    exit 1
-fi
-
-step 4 "生成并校验配置"
-if $ENABLE_SS; then PSK_SS=$(rand_pass); fi
-if $ENABLE_HY2; then PSK_HY2=$(rand_pass); fi
-if $ENABLE_TUIC; then
-    PSK_TUIC=$(rand_pass)
-    UUID_TUIC=$(rand_uuid)
-fi
-if $ENABLE_REALITY; then UUID=$(rand_uuid); fi
-if $ENABLE_ANYTLS; then
-    ANYTLS_USER=admin
-    ANYTLS_PSK=$(openssl rand -base64 16)
-fi
-
-# -----------------------
-# 生成 Reality 密钥对（必须在 sing-box 安装之后）
-generate_reality_keys() {
-    if ! $ENABLE_REALITY && ! $ENABLE_ANYTLS; then
-        info "跳过 Reality 密钥生成（未选择 Reality 协议）"
-        return 0
-    fi
-    
-    info "生成 Reality 密钥对..."
-    
-    if ! command -v sing-box >/dev/null 2>&1; then
-        err "sing-box 未安装，无法生成 Reality 密钥"
-        exit 1
-    fi
-    
-    REALITY_KEYS=$(sing-box generate reality-keypair 2>&1) || {
-        err "生成 Reality 密钥失败"
-        exit 1
-    }
-    
-    REALITY_PK=$(echo "$REALITY_KEYS" | grep "PrivateKey" | awk '{print $NF}' | tr -d '\r')
-    REALITY_PUB=$(echo "$REALITY_KEYS" | grep "PublicKey" | awk '{print $NF}' | tr -d '\r')
-    REALITY_SID=$(sing-box generate rand 8 --hex 2>&1) || {
-        err "生成 Reality ShortID 失败"
-        exit 1
-    }
-    
-    if [ -z "$REALITY_PK" ] || [ -z "$REALITY_PUB" ] || [ -z "$REALITY_SID" ]; then
-        err "Reality 密钥生成结果为空"
-        exit 1
-    fi
-    
-    mkdir -p /etc/sing-box
-    echo -n "$REALITY_PUB" > /etc/sing-box/.reality_pub
-    echo -n "$REALITY_SID" > /etc/sing-box/.reality_sid
-    
-    info "Reality 密钥已生成"
+show_menu() {
+    local summary
+    panel_heading "Sing-box 管理面板"
+    if running; then status_line 32 "  ● 运行中"; else status_line 33 "  ○ 服务未运行"; fi
+    if summary=$(jq -er '
+        .inbounds | "\(length) 个入站    \([.[]|if .type=="shadowsocks" then 1 else (.users|length) end]|add // 0) 个账号"
+    ' "$CONFIG_PATH" 2>/dev/null); then
+        printf '  %s\n\n' "$summary"
+    else warn "配置异常，请选择 4 检查配置"; fi
+    panel_section "用户与节点"
+    printf '    1) 查看节点链接\n    2) 用户管理\n\n'
+    panel_section "配置与服务"
+    printf '    3) 修改入站端口\n    4) 查看或编辑配置\n    5) 服务与日志\n\n'
+    panel_section "系统维护"
+    printf '    6) 更新面板或核心\n'
+    status_line 31 "    7)" "卸载 sing-box"
+    printf '\n    0) 退出\n\n请选择操作 [0 退出]：'
 }
 
-generate_reality_keys
+panel_main() {
+    local choice
+    check_root
+    lock_panel
+    while true; do
+        show_menu
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1) accounts links || true ;;
+            2) accounts users || true ;;
+            3) change_port || warn "端口调整未完成"; panel_pause ;;
+            4) config_menu || true ;;
+            5) service_menu || true ;;
+            6) update_menu || true ;;
+            7) uninstall || err "卸载未完成，请检查包管理器" ;;
+            0) return 0 ;;
+            *) warn "请输入 0–7" ;;
+        esac
+    done
+}
 
-# -----------------------
-# 生成 HY2/TUIC 自签证书(仅在需要时)
-generate_cert() {
-    if ! $ENABLE_HY2 && ! $ENABLE_TUIC; then
-        info "跳过证书生成(未选择 HY2 或 TUIC)"
-        return 0
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then panel_main; fi
+SB_SCRIPT
+}
+
+# 安装向导和 sb 共用上面的函数；只向磁盘安装面板部分。
+panel_lib=$(mktemp)
+trap 'rm -f -- "$panel_lib"' EXIT
+panel_source > "$panel_lib"
+# shellcheck source=/dev/null
+source "$panel_lib"
+rm -f -- "$panel_lib"
+trap - EXIT
+
+install_panel() (
+    local draft legacy
+    mkdir -p /usr/local/bin || return 1
+    draft=$(mktemp -d /usr/local/bin/.sb.XXXXXX) || return 1
+    trap 'rm -rf -- "$draft"' EXIT
+    panel_source > "$draft/sb" && bash -n "$draft/sb" && chmod 755 "$draft/sb" || return 1
+    if [[ ! -f "$META" ]]; then
+        read_meta || return 1
+        write_meta "$draft/meta" && mv -f "$draft/meta" "$META" || return 1
     fi
-    
-    info "生成 HY2/TUIC 自签证书..."
-    mkdir -p /etc/sing-box/certs
-    
-    if [ ! -f /etc/sing-box/certs/fullchain.pem ] || [ ! -f /etc/sing-box/certs/privkey.pem ]; then
-        openssl req -x509 -newkey rsa:2048 -nodes \
-          -keyout /etc/sing-box/certs/privkey.pem \
-          -out /etc/sing-box/certs/fullchain.pem \
-          -days 3650 \
-          -subj "/CN=www.bing.com" || {
-            err "证书生成失败"
-            exit 1
-        }
-        info "证书已生成"
+    # 保留旧安装留下的导出和缓存，收紧访问权限。新版不再写入它们。
+    for legacy in "$BASE"/{.config_cache,uris.txt,config.json.bak}; do
+        if [[ -f "$legacy" && ! -L "$legacy" ]]; then chmod 600 "$legacy" || return 1; fi
+    done
+    if [[ -e /usr/bin/sb && ! -L /usr/bin/sb ]]; then
+        warn "保留已有的 /usr/bin/sb，可直接使用 $PANEL"
     else
-        info "证书已存在"
+        ln -sfn "$PANEL" /usr/bin/sb || return 1
     fi
+    mv -f "$draft/sb" "$PANEL" || return 1
+    ok "管理面板已更新 · $PANEL"
+)
+
+setup_rotation() {
+    [[ "$OS" == alpine ]] || return 0
+    if ! command -v logrotate >/dev/null; then
+        warn "未安装 logrotate，建议安装后重新更新面板以启用日志轮换"
+        return 0
+    fi
+    mkdir -p /etc/logrotate.d
+    cat >/etc/logrotate.d/sb-managed <<'ROTATE'
+/var/log/sing-box.log /var/log/sing-box.err {
+    daily
+    maxsize 10M
+    rotate 5
+    missingok
+    notifempty
+    copytruncate
+    compress
+}
+ROTATE
 }
 
-generate_cert
-
-# -----------------------
-# 生成配置文件
-CONFIG_PATH="/etc/sing-box/config.json"
-
-create_config() {
-    info "生成配置文件: $CONFIG_PATH"
-
-    mkdir -p "$(dirname "$CONFIG_PATH")"
-
-    # 构建 inbounds 内容（使用临时文件避免字符串处理问题）
-    local TEMP_INBOUNDS="/tmp/singbox_inbounds_$.json"
-    > "$TEMP_INBOUNDS"
-    
-    local need_comma=false
-    
-    if $ENABLE_SS; then
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_SS'
-    {
-      "type": "shadowsocks",
-      "listen": "::",
-      "listen_port": PORT_SS_PLACEHOLDER,
-      "method": "METHOD_SS_PLACEHOLDER",
-      "password": "PSK_SS_PLACEHOLDER",
-      "tag": "ss-in"
-    }
-INBOUND_SS
-        sed -i "s|PORT_SS_PLACEHOLDER|$PORT_SS|g" "$TEMP_INBOUNDS"
-        sed -i "s|METHOD_SS_PLACEHOLDER|$SS_METHOD|g" "$TEMP_INBOUNDS"
-        sed -i "s|PSK_SS_PLACEHOLDER|$PSK_SS|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-    
-    if $ENABLE_HY2; then
-        $need_comma && echo "," >> "$TEMP_INBOUNDS"
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_HY2'
-    {
-      "type": "hysteria2",
-      "tag": "hy2-in",
-      "listen": "::",
-      "listen_port": PORT_HY2_PLACEHOLDER,
-      "users": [
-        {
-          "name": "admin",
-          "password": "PSK_HY2_PLACEHOLDER"
-        }
-      ],
-      "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "/etc/sing-box/certs/fullchain.pem",
-        "key_path": "/etc/sing-box/certs/privkey.pem"
-      }
-    }
-INBOUND_HY2
-        sed -i "s|PORT_HY2_PLACEHOLDER|$PORT_HY2|g" "$TEMP_INBOUNDS"
-        sed -i "s|PSK_HY2_PLACEHOLDER|$PSK_HY2|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-    
-    if $ENABLE_TUIC; then
-        $need_comma && echo "," >> "$TEMP_INBOUNDS"
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_TUIC'
-    {
-      "type": "tuic",
-      "tag": "tuic-in",
-      "listen": "::",
-      "listen_port": PORT_TUIC_PLACEHOLDER,
-      "users": [
-        {
-          "name": "admin",
-          "uuid": "UUID_TUIC_PLACEHOLDER",
-          "password": "PSK_TUIC_PLACEHOLDER"
-        }
-      ],
-      "congestion_control": "bbr",
-      "tls": {
-        "enabled": true,
-        "alpn": ["h3"],
-        "certificate_path": "/etc/sing-box/certs/fullchain.pem",
-        "key_path": "/etc/sing-box/certs/privkey.pem"
-      }
-    }
-INBOUND_TUIC
-        sed -i "s|PORT_TUIC_PLACEHOLDER|$PORT_TUIC|g" "$TEMP_INBOUNDS"
-        sed -i "s|UUID_TUIC_PLACEHOLDER|$UUID_TUIC|g" "$TEMP_INBOUNDS"
-        sed -i "s|PSK_TUIC_PLACEHOLDER|$PSK_TUIC|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-    
-    if $ENABLE_REALITY; then
-        $need_comma && echo "," >> "$TEMP_INBOUNDS"
-        cat >> "$TEMP_INBOUNDS" <<'INBOUND_REALITY'
-    {
-      "type": "vless",
-      "tag": "vless-in",
-      "listen": "::",
-      "listen_port": PORT_REALITY_PLACEHOLDER,
-      "users": [
-        {
-          "name": "admin",
-          "uuid": "UUID_REALITY_PLACEHOLDER",
-          "flow": "xtls-rprx-vision"
-        }
-      ],
-      "tls": {
-        "enabled": true,
-        "server_name": "REALITY_SNI_PLACEHOLDER",
-        "reality": {
-          "enabled": true,
-          "handshake": {
-            "server": "REALITY_SNI_PLACEHOLDER",
-            "server_port": 443
-          },
-          "private_key": "REALITY_PK_PLACEHOLDER",
-          "short_id": ["REALITY_SID_PLACEHOLDER"]
-        }
-      }
-    }
-INBOUND_REALITY
-        sed -i "s|PORT_REALITY_PLACEHOLDER|$PORT_REALITY|g" "$TEMP_INBOUNDS"
-        sed -i "s|UUID_REALITY_PLACEHOLDER|$UUID|g" "$TEMP_INBOUNDS"
-        sed -i "s|REALITY_PK_PLACEHOLDER|$REALITY_PK|g" "$TEMP_INBOUNDS"
-        sed -i "s|REALITY_SID_PLACEHOLDER|$REALITY_SID|g" "$TEMP_INBOUNDS"
-        sed -i "s|REALITY_SNI_PLACEHOLDER|$REALITY_SNI|g" "$TEMP_INBOUNDS"
-        need_comma=true
-    fi
-
-    if $ENABLE_ANYTLS; then
-    $need_comma && echo "," >> "$TEMP_INBOUNDS"
-    cat >> "$TEMP_INBOUNDS" <<'INBOUND_ANYTLS'
-    {
-      "type": "anytls",
-      "tag": "anytls-in",
-      "listen": "::",
-      "listen_port": PORT_ANYTLS_PLACEHOLDER,
-      "users": [
-        {
-          "name": "ANYTLS_USER_PLACEHOLDER",
-          "password": "ANYTLS_PSK_PLACEHOLDER"
-        }
-      ],
-      "padding_scheme": [],
-      "tls": {
-        "enabled": true,
-        "server_name": "REALITY_SNI_PLACEHOLDER",
-        "reality": {
-          "enabled": true,
-          "handshake": {
-            "server": "REALITY_SNI_PLACEHOLDER",
-            "server_port": 443
-          },
-          "private_key": "REALITY_PK_PLACEHOLDER",
-          "short_id": [
-            "REALITY_SID_PLACEHOLDER"
-          ]
-        }
-      }
-    }
-INBOUND_ANYTLS
-
-    sed -i "s|PORT_ANYTLS_PLACEHOLDER|$PORT_ANYTLS|g" "$TEMP_INBOUNDS"
-    sed -i "s|ANYTLS_USER_PLACEHOLDER|$ANYTLS_USER|g" "$TEMP_INBOUNDS"
-    sed -i "s|ANYTLS_PSK_PLACEHOLDER|$ANYTLS_PSK|g" "$TEMP_INBOUNDS"
-    sed -i "s|REALITY_PK_PLACEHOLDER|$REALITY_PK|g" "$TEMP_INBOUNDS"
-    sed -i "s|REALITY_SID_PLACEHOLDER|$REALITY_SID|g" "$TEMP_INBOUNDS"
-    sed -i "s|REALITY_SNI_PLACEHOLDER|$REALITY_SNI|g" "$TEMP_INBOUNDS"
-
-    need_comma=true
-    fi
-
-    # 生成最终配置
-    local pending_config
-    pending_config=$(mktemp "$(dirname "$CONFIG_PATH")/.config.XXXXXXXX.json")
-    cat > "$pending_config" <<'CONFIG_HEAD'
-{
-  "log": {
-    "level": "info",
-    "timestamp": true
-  },
-  "ntp": {
-    "enabled": true,
-    "server": "time.apple.com",
-    "server_port": 123,
-    "interval": "30m"
-  },
-  "inbounds": [
-CONFIG_HEAD
-    
-    cat "$TEMP_INBOUNDS" >> "$pending_config"
-    
-    cat >> "$pending_config" <<'CONFIG_TAIL'
-  ],
-  "outbounds": [
-    {
-      "type": "direct",
-      "tag": "direct-out"
-    }
-  ]
-}
-CONFIG_TAIL
-
-    rm -f "$TEMP_INBOUNDS"
-
-    if ! sing-box check -c "$pending_config" >> "$install_log" 2>&1; then
-        rm -f "$pending_config"
-        err "新配置校验失败。日志：$install_log"
-        tail -n 15 "$install_log" >&2
-        exit 1
-    fi
-    mv -f "$pending_config" "$CONFIG_PATH"
-    ok "配置校验通过：$CONFIG_PATH"
-
-    # 保存协议选择到文件（确保持久化）
-    cat > /etc/sing-box/.protocols <<EOF
-ENABLE_SS=$ENABLE_SS
-ENABLE_HY2=$ENABLE_HY2
-ENABLE_TUIC=$ENABLE_TUIC
-ENABLE_REALITY=$ENABLE_REALITY
-ENABLE_ANYTLS=$ENABLE_ANYTLS
-EOF
-    if [[ -n "$suffix" ]]; then
-        printf '%s\n' "$suffix" > /root/node_names.txt
-    fi
-
-    # 保存配置缓存（追加/覆盖）
-    cat > /etc/sing-box/.config_cache <<CACHEEOF
-ENABLE_SS=$ENABLE_SS
-ENABLE_HY2=$ENABLE_HY2
-ENABLE_TUIC=$ENABLE_TUIC
-ENABLE_REALITY=$ENABLE_REALITY
-ENABLE_ANYTLS=$ENABLE_ANYTLS
-CACHEEOF
-
-    $ENABLE_SS && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-SS_PORT=$PORT_SS
-SS_PSK=$PSK_SS
-SS_METHOD=$SS_METHOD
-CACHEEOF
-
-    $ENABLE_HY2 && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-HY2_PORT=$PORT_HY2
-HY2_PSK=$PSK_HY2
-CACHEEOF
-
-    $ENABLE_TUIC && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-TUIC_PORT=$PORT_TUIC
-TUIC_UUID=$UUID_TUIC
-TUIC_PSK=$PSK_TUIC
-CACHEEOF
-
-    $ENABLE_REALITY && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-REALITY_PORT=$PORT_REALITY
-REALITY_UUID=$UUID
-REALITY_PK=$REALITY_PK
-REALITY_SID=$REALITY_SID
-REALITY_PUB=$REALITY_PUB
-REALITY_SNI=$REALITY_SNI
-CACHEEOF
-
-    $ENABLE_ANYTLS && cat >> /etc/sing-box/.config_cache <<CACHEEOF
-ANYTLS_PORT=$PORT_ANYTLS
-ANYTLS_USER=$ANYTLS_USER
-ANYTLS_PSK=$ANYTLS_PSK
-CACHEEOF
-
-    # 全局写入 CUSTOM_IP（哪怕为空也写）
-    echo "CUSTOM_IP=$CUSTOM_IP" >> /etc/sing-box/.config_cache
-
-    info "配置缓存已保存到 /etc/sing-box/.config_cache"
+panel_only() {
+    [[ -f "$CONFIG_PATH" ]] || { err "未找到 $CONFIG_PATH"; exit 1; }
+    command -v jq >/dev/null || { err "请先安装 jq"; exit 1; }
+    lock_panel
+    install_panel
+    setup_rotation
+    info "已保留账号、端口和出口，未重启服务。输入 sb 打开面板。"
 }
 
-# 调用配置生成
-create_config
+install_deps() (
+    umask 022
+    case "$OS" in
+        alpine) apk add --no-cache bash curl ca-certificates openssl openrc jq flock logrotate ;;
+        debian)
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y && apt-get install -y --no-install-recommends curl ca-certificates openssl jq util-linux ;;
+        redhat) yum install -y curl ca-certificates openssl jq util-linux ;;
+        *) err "不支持当前系统"; return 1 ;;
+    esac
+)
 
-step 5 "配置并启动服务"
+choose_protocols() {
+    local list number t
+    local -a numbers=()
+    if [[ "$MODE" == --ss-only ]]; then numbers=(1)
+    else
+        panel_heading "选择入站协议"
+        printf '  1) Shadowsocks\n  2) Hysteria2\n  3) TUIC\n  4) VLESS + REALITY\n  5) AnyTLS + REALITY\n\n'
+        printf '请输入编号，多个用空格隔开（如 2 4 5）：'
+        IFS= read -r list
+        read -r -a numbers <<< "$list"
+    fi
+    (( ${#numbers[@]} )) || { err "未选择协议"; return 1; }
+    for number in "${numbers[@]}"; do
+        [[ "$number" =~ ^[1-5]$ ]] || { err "请选择 1–5"; return 1; }
+        t=${TYPES[number-1]}
+        ENABLED[$t]=1
+        case "$t" in
+            vless|anytls) NEED_REALITY=true ;;
+            hysteria2|tuic) NEED_CERT=true ;;
+        esac
+    done
+}
 
-# -----------------------
-# 设置服务
-setup_service() {
-    info "配置系统服务..."
-    
-    if [ "$OS" = "alpine" ]; then
-        SERVICE_PATH="/etc/init.d/sing-box"
-        
-        cat > "$SERVICE_PATH" <<'OPENRC'
+choose_port() {
+    local t="$1" default="$2" value protocol taken attempts=0
+    while true; do
+        if [[ -n "$default" ]]; then value=$default
+        else
+            printf '  %s · 端口（回车随机）：' "$(user_protocol_name "$t")"
+            IFS= read -r value || return 1
+        fi
+        if [[ -z "$value" ]]; then
+            while true; do
+                attempts=$((attempts+1))
+                (( attempts < 100 )) || { err "无法分配随机端口"; return 1; }
+                value=$((10000 + (RANDOM * 32768 + RANDOM) % 50001))
+                [[ -z "${USED["tcp:$value"]:-}${USED["udp:$value"]:-}" ]] && port_free "$t" "$value" && break
+            done
+        fi
+        taken=false
+        if valid_port "$value"; then
+            for protocol in $(networks "$t"); do
+                if [[ -n "${USED["$protocol:$value"]:-}" ]]; then taken=true; fi
+            done
+            if ! $taken && ! port_free "$t" "$value"; then
+                # 重建时允许当前 sing-box 重用原入站端口，启动后仍检查状态。
+                if [[ ! -s "$CONFIG_PATH" ]] || ! running || ! jq -e --arg t "$t" --argjson p "$value" \
+                    'any(.inbounds[]; .type==$t and .listen_port==$p)' "$CONFIG_PATH" >/dev/null; then taken=true; fi
+            fi
+            if ! $taken; then
+                for protocol in $(networks "$t"); do USED["$protocol:$value"]=1; done
+                PORTS[$t]=$value
+                return 0
+            fi
+        fi
+        warn "端口须为 1–65535 的整数，且不能与已有监听冲突"
+        [[ -z "$default" ]] || return 1
+    done
+}
+
+ask_settings() {
+    local t input p
+    panel_heading "安装设置"
+    if [[ "$MODE" != --ss-only ]]; then
+        printf '节点名称（可留空）：'
+        IFS= read -r input
+        NODE_SUFFIX=${input:+-$input}
+        printf '连接 IP 或域名（留空自动检测）：'
+        IFS= read -r CUSTOM_IP
+        valid_host "$CUSTOM_IP" || { err "连接地址格式不正确"; return 1; }
+        if [[ -n "${ENABLED[shadowsocks]:-}" ]]; then
+            printf '\n  1) 2022-blake3-aes-128-gcm（默认）\n  2) aes-128-gcm\n\n选择 SS 加密方式：'
+            IFS= read -r input
+            case "$input" in 1|"") ;; 2) METHOD=aes-128-gcm ;; *) err "加密方式无效"; return 1 ;; esac
+        fi
+        if $NEED_REALITY; then
+            printf 'REALITY SNI（默认 addons.mozilla.org）：'
+            IFS= read -r input
+            SNI=${input:-addons.mozilla.org}
+            [[ "$SNI" =~ ^[a-zA-Z0-9.-]+$ ]] || { err "SNI 应为域名"; return 1; }
+        fi
+    fi
+    printf '\n'
+    for t in "${TYPES[@]}"; do
+        [[ -n "${ENABLED[$t]:-}" ]] || continue
+        case "$t" in
+            shadowsocks) p=${SINGBOX_PORT_SS:-}; if [[ "$MODE" == --ss-only ]]; then p=${SINGBOX_PORT:-}; fi ;;
+            hysteria2) p=${SINGBOX_PORT_HY2:-} ;;
+            tuic) p=${SINGBOX_PORT_TUIC:-} ;;
+            vless) p=${SINGBOX_PORT_REALITY:-} ;;
+            anytls) p=${SINGBOX_PORT_ANYTLS:-} ;;
+        esac
+        choose_port "$t" "$p"
+    done
+    if [[ "$MODE" == --ss-only ]]; then
+        PSK=${SINGBOX_PASSWORD:-}
+        if [[ -z "$PSK" ]]; then
+            printf 'SS 2022 密钥（16 字节 Base64，留空自动生成）：'
+            IFS= read -r PSK
+        fi
+    fi
+    panel_heading "确认安装"
+    printf '  连接地址    %s\n  节点名称    %s\n' "${CUSTOM_IP:-自动检测}" "${NODE_SUFFIX:1}"
+    for t in "${TYPES[@]}"; do
+        [[ -n "${ENABLED[$t]:-}" ]] || continue
+        printf '  %-20s %s · %s\n' "$(user_protocol_name "$t")" "${PORTS[$t]}" "$(networks "$t")"
+    done
+    if $NEED_REALITY; then printf '  REALITY SNI    %s\n' "$SNI"; fi
+    if [[ -n "${ENABLED[shadowsocks]:-}" ]]; then printf '  SS 加密方式    %s\n' "$METHOD"; fi
+    if $REBUILD; then warn "将备份后重建全部账号、密钥和出口，原有客户端链接会失效"; fi
+    if [[ "$MODE" == --ss-only && -n "${SINGBOX_PORT:-}" && -n "${SINGBOX_PASSWORD:-}" ]]; then return 0; fi
+    if ! confirm "继续安装？"; then info "安装已取消"; exit 0; fi
+}
+
+make_candidates() {
+    local keys="" private="" pub="" sid="" hpass="" tpass="" apass="" uuid="" tuid=""
+    local certdir="$BASE/certs"
+    if [[ -n "${ENABLED[shadowsocks]:-}" && -z "$PSK" ]]; then PSK=$(rand_pass); fi
+    if [[ -n "${ENABLED[tuic]:-}" ]]; then tpass=$(rand_pass); tuid=$(rand_uuid); fi
+    if [[ -n "${ENABLED[hysteria2]:-}" ]]; then hpass=$(rand_pass); fi
+    if [[ -n "${ENABLED[anytls]:-}" ]]; then apass=$(rand_pass); fi
+    if [[ -n "${ENABLED[vless]:-}" ]]; then uuid=$(rand_uuid); fi
+    if $NEED_REALITY; then
+        keys=$(sing-box generate reality-keypair)
+        private=$(awk '/PrivateKey/{print $NF}' <<< "$keys")
+        pub=$(awk '/PublicKey/{print $NF}' <<< "$keys")
+        sid=$(sing-box generate rand 8 --hex)
+        [[ -n "$private" && -n "$pub" && -n "$sid" ]] || { err "生成 REALITY 密钥失败"; return 1; }
+        printf '%s\n' "$pub" > "$STAGE/.reality_pub"
+        printf '%s\n' "$sid" > "$STAGE/.reality_sid"
+    fi
+    if $NEED_CERT && [[ ! -s "$certdir/fullchain.pem" || ! -s "$certdir/privkey.pem" ]]; then
+        certdir="$STAGE/certs"
+        mkdir -p "$certdir"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=www.bing.com \
+            -keyout "$certdir/privkey.pem" -out "$certdir/fullchain.pem" >> "$INSTALL_LOG" 2>&1
+    fi
+    write_meta "$STAGE/.sb-meta.json"
+    printf '%s\n' "$PSK" "$hpass" "$tpass" "$tuid" "$uuid" "$apass" "$private" "$sid" |
+    jq -Rn --arg ss "${PORTS[shadowsocks]:-}" --arg hy "${PORTS[hysteria2]:-}" \
+        --arg tu "${PORTS[tuic]:-}" --arg vl "${PORTS[vless]:-}" --arg at "${PORTS[anytls]:-}" \
+        --arg method "$METHOD" --arg sni "$SNI" --arg cert "$certdir" '
+        [inputs] as $k
+        | {enabled:true,alpn:["h3"],certificate_path:($cert+"/fullchain.pem"),key_path:($cert+"/privkey.pem")} as $tls
+        | {enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},
+            private_key:$k[6],short_id:[$k[7]]}} as $real
+        | {log:{level:"warn",timestamp:true},inbounds:[
+            (if $ss!="" then {type:"shadowsocks",tag:"ss-in",listen_port:($ss|tonumber),method:$method,password:$k[0]} else empty end),
+            (if $hy!="" then {type:"hysteria2",tag:"hy2-in",listen_port:($hy|tonumber),
+                users:[{name:"admin",password:$k[1]}],tls:$tls} else empty end),
+            (if $tu!="" then {type:"tuic",tag:"tuic-in",listen_port:($tu|tonumber),
+                users:[{name:"admin",password:$k[2],uuid:$k[3]}],congestion_control:"bbr",tls:$tls} else empty end),
+            (if $vl!="" then {type:"vless",tag:"vless-in",listen_port:($vl|tonumber),
+                users:[{name:"admin",uuid:$k[4],flow:"xtls-rprx-vision"}],tls:$real} else empty end),
+            (if $at!="" then {type:"anytls",tag:"anytls-in",listen_port:($at|tonumber),
+                users:[{name:"admin",password:$k[5]}],tls:$real} else empty end)
+        ] | map(.listen="::"),outbounds:[{type:"direct",tag:"direct-out"}]}
+    ' > "$STAGE/config.json"
+    sing-box check -c "$STAGE/config.json"
+}
+
+write_service() {
+    if [[ "$OS" == alpine ]]; then
+        cat > "$STAGE/service" <<'OPENRC'
 #!/sbin/openrc-run
-
 name="sing-box"
 description="Sing-box Proxy Server"
+supervisor=supervise-daemon
 command="/usr/bin/sing-box"
 command_args="run -c /etc/sing-box/config.json"
-pidfile="/run/${RC_SVCNAME}.pid"
-command_background="yes"
+respawn_delay=5
+respawn_max=0
 output_log="/var/log/sing-box.log"
 error_log="/var/log/sing-box.err"
-# 自动拉起（程序崩溃、OOM、被 kill 后自动恢复）
-supervisor=supervise-daemon
-supervise_daemon_args="--respawn-max 0 --respawn-delay 5"
-
 depend() {
     need net
     after firewall
 }
-
-start_pre() {
-    checkpath --directory --mode 0755 /var/log
-    checkpath --directory --mode 0755 /run
-}
 OPENRC
-        
-        chmod +x "$SERVICE_PATH"
-        rc-update add sing-box default >/dev/null 2>&1 || warn "添加开机自启失败"
-        rc-service sing-box restart || {
-            err "服务启动失败"
-            tail -20 /var/log/sing-box.err 2>/dev/null || tail -20 /var/log/sing-box.log 2>/dev/null || true
-            exit 1
-        }
-        
-        sleep 2
-        if rc-service sing-box status >/dev/null 2>&1; then
-            ok "OpenRC 服务正在运行"
-        else
-            err "服务状态异常"
-            exit 1
-        fi
-        
+        chmod 755 "$STAGE/service"
     else
-        SERVICE_PATH="/etc/systemd/system/sing-box.service"
-        
-        cat > "$SERVICE_PATH" <<'SYSTEMD'
+        cat > "$STAGE/service" <<'SYSTEMD'
 [Unit]
 Description=Sing-box Proxy Server
-Documentation=https://sing-box.sagernet.org
 After=network.target nss-lookup.target
 Wants=network.target
 
@@ -1924,119 +1258,161 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 SYSTEMD
-        
-        systemctl daemon-reload
-        systemctl enable sing-box >/dev/null 2>&1
-        systemctl restart sing-box || {
-            err "服务启动失败"
-            journalctl -u sing-box -n 30 --no-pager
-            exit 1
-        }
-        
-        sleep 2
-        if systemctl is-active sing-box >/dev/null 2>&1; then
-            ok "Systemd 服务正在运行"
-        else
-            err "服务状态异常"
-            exit 1
-        fi
+        chmod 644 "$STAGE/service"
     fi
-    
-    info "服务配置完成: $SERVICE_PATH"
 }
 
-setup_service
-
-# -----------------------
-# 获取公网 IP
-get_public_ip() {
-    local ip=""
-    for url in \
-        "https://api.ipify.org" \
-        "https://ipinfo.io/ip" \
-        "https://ifconfig.me" \
-        "https://icanhazip.com" \
-        "https://ipecho.net/plain"; do
-        ip=$(curl -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
-        if [ -n "$ip" ] && [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "$ip"
-            return 0
+snapshot() {
+    local f
+    mkdir -p /var/backups/sing-box
+    BACKUP=$(mktemp -d /var/backups/sing-box/before-install.XXXXXX)
+    for f in "${MANAGED[@]}"; do
+        if [[ -e "$BASE/$f" ]]; then
+            mkdir -p "$BACKUP/$(dirname "$f")"
+            cp -a "$BASE/$f" "$BACKUP/$f"
         fi
     done
-    return 1
+    if [[ -f "$UNIT" ]]; then cp -a "$UNIT" "$BACKUP/service"; fi
+    if running; then WAS_ACTIVE=true; fi
+    if [[ "$OS" == alpine ]]; then
+        if [[ -L /etc/runlevels/default/sing-box ]]; then WAS_ENABLED=true; fi
+    elif systemctl is-enabled --quiet sing-box 2>/dev/null; then WAS_ENABLED=true; fi
+    if $REBUILD; then info "旧配置备份位于 $BACKUP"; fi
 }
 
-# 如果用户提供了 CUSTOM_IP，则优先使用；否则自动检测出口 IP
-if [ -n "${CUSTOM_IP:-}" ]; then
-    PUB_IP="$CUSTOM_IP"
-    info "使用用户提供的连接IP或ddns域名 : $PUB_IP"
-else
-    PUB_IP=$(get_public_ip || echo "YOUR_SERVER_IP")
-    if [ "$PUB_IP" = "YOUR_SERVER_IP" ]; then
-        warn "无法获取公网 IP,请手动替换"
+enable_service() {
+    if [[ "$OS" == alpine ]]; then
+        if ! $WAS_ENABLED; then rc-update add sing-box default; fi
     else
-        info "检测到公网 IP: $PUB_IP"
-    fi
-fi
-
-# -----------------------
-# 生成链接(仅生成已选择的协议)
-generate_uris() {
-    local host="$PUB_IP"
-    
-    if $ENABLE_SS; then
-        local ss_userinfo="${SS_METHOD}:${PSK_SS}"
-        ss_encoded=$(printf "%s" "$ss_userinfo" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        ss_b64=$(printf "%s" "$ss_userinfo" | base64 -w0 2>/dev/null || printf "%s" "$ss_userinfo" | base64 | tr -d '\n')
-
-        printf '  %s\n' "Shadowsocks (SS)"
-        echo "ss://${ss_encoded}@${host}:${PORT_SS}#ss${suffix}"
-        echo "ss://${ss_b64}@${host}:${PORT_SS}#ss${suffix}"
-        echo ""
-    fi
-    
-    if $ENABLE_HY2; then
-        hy2_encoded=$(printf "%s" "$PSK_HY2" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        printf '  %s\n' "Hysteria2 (HY2)"
-        echo "hy2://${hy2_encoded}@${host}:${PORT_HY2}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${suffix}"
-        echo ""
-    fi
-
-    if $ENABLE_TUIC; then
-        tuic_encoded=$(printf "%s" "$PSK_TUIC" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        printf '  %s\n' "TUIC"
-        echo "tuic://${UUID_TUIC}:${tuic_encoded}@${host}:${PORT_TUIC}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${suffix}"
-        echo ""
-    fi
-    
-    if $ENABLE_REALITY; then
-        printf '  %s\n' "VLESS Reality"
-        echo "vless://${UUID}@${host}:${PORT_REALITY}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#reality${suffix}"
-        echo ""
-    fi
-
-    if $ENABLE_ANYTLS; then
-        anytls_user_encoded=$(printf "%s" "$ANYTLS_USER" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        anytls_pass_encoded=$(printf "%s" "$ANYTLS_PSK" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
-        printf '  %s\n' "AnyTLS Reality"
-        echo "anytls://${anytls_pass_encoded}@${host}:${PORT_ANYTLS}/?security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}#anytls${suffix}"
-        echo ""
+        systemctl daemon-reload
+        systemctl enable sing-box
     fi
 }
 
-# -----------------------
-# -----------------------
-install_sb
+restore_previous() {
+    local f failed=false
+    if running; then service_cmd stop || true; fi
+    if ! $WAS_ENABLED; then
+        if [[ "$OS" == alpine ]]; then rc-update del sing-box default || true
+        else systemctl disable sing-box || true; fi
+    fi
+    for f in "${MANAGED[@]}"; do
+        if [[ -f "$BACKUP/$f" ]]; then
+            cp -p "$BACKUP/$f" "$BASE/$f" || failed=true
+        else
+            rm -f "$BASE/$f" || failed=true
+        fi
+    done
+    if [[ -f "$BACKUP/service" ]]; then cp -p "$BACKUP/service" "$UNIT" || failed=true
+    else rm -f "$UNIT" || failed=true; fi
+    if [[ "$OS" != alpine ]]; then systemctl daemon-reload || failed=true; fi
+    if $WAS_ACTIVE; then restart_checked || failed=true; fi
+    if $failed; then err "部分恢复失败，备份位于 $BACKUP"; else warn "已恢复安装前的配置和服务状态"; fi
+}
 
-printf '\n  ────────────────────────────────────\n'
-ok "Sing-box 部署完成"
-field '连接地址' "$PUB_IP"
-show_protocol_ports
-if $ENABLE_REALITY || $ENABLE_ANYTLS; then field 'Reality SNI' "$REALITY_SNI"; fi
-field '配置文件' "$CONFIG_PATH"
-field '服务文件' "$SERVICE_PATH"
-field '安装日志' "$install_log"
-field '管理命令' 'sb'
+finish_install() {
+    local rc=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    if $PUBLISHING; then restore_previous; fi
+    if [[ -n "$STAGE" ]]; then rm -rf -- "$STAGE"; fi
+    if (( rc != 0 )); then err "安装未完成。详细日志见 $INSTALL_LOG"; fi
+    exit "$rc"
+}
 
-printf '\n  客户端链接\n\n'
-generate_uris
+publish_config() {
+    local f
+    if [[ -L "$UNIT" ]]; then err "检测到自定义服务文件链接，请先检查 $UNIT"; return 1; fi
+    snapshot
+    PUBLISHING=true
+    if [[ -d "$STAGE/certs" ]]; then
+        mkdir -p "$BASE/certs"
+        mv -f "$STAGE/certs/"*.pem "$BASE/certs/"
+        jq --arg cert "$BASE/certs" '
+            .inbounds |= map(if (.type=="hysteria2" or .type=="tuic")
+                then .tls.certificate_path=($cert+"/fullchain.pem") | .tls.key_path=($cert+"/privkey.pem")
+                else . end)' "$STAGE/config.json" > "$STAGE/final.json"
+        mv -f "$STAGE/final.json" "$STAGE/config.json"
+    fi
+    sing-box check -c "$STAGE/config.json"
+    for f in .reality_pub .reality_sid .sb-meta.json config.json; do
+        if [[ -f "$STAGE/$f" ]]; then mv -f "$STAGE/$f" "$BASE/$f"
+        else rm -f "$BASE/$f"; fi
+    done
+    rm -f "$BASE/.config_cache" "$BASE/.protocols" "$BASE/uris.txt"
+    cp -p "$STAGE/service" "$UNIT"
+    enable_service
+    if ! restart_checked; then err "服务启动失败"; return 1; fi
+    install_panel
+    PUBLISHING=false
+    if ! $REBUILD; then rm -rf -- "$BACKUP"; fi
+}
+
+installer_main() {
+    local reply i count
+    MODE=${1:-}
+    check_root
+    case "$MODE" in
+        --update-panel) panel_only; return ;;
+        --ss-only|"") ;;
+        *) err "参数无效，可用 --update-panel 或 --ss-only"; exit 1 ;;
+    esac
+    REBUILD=false
+    if [[ -e "$CONFIG_PATH" ]]; then
+        if [[ "$MODE" == --ss-only ]]; then
+            err "检测到现有配置，SS 精简入口已退出，不会覆盖任何账号"
+            return 1
+        fi
+        panel_heading "检测到现有 sing-box"
+        if command -v jq >/dev/null; then
+            jq -r '"  \(.inbounds|length) 个入站 · \([.inbounds[]|if .type=="shadowsocks" then 1 else (.users|length) end]|add // 0) 个账号 · \(.outbounds|length) 个出口"' \
+                "$CONFIG_PATH" || warn "旧配置无法解析"
+        fi
+        printf '\n  1) 仅更新面板（默认，保留配置，不重启）\n'
+        status_line 31 '  2)' '备份并重建全部配置（旧链接失效）'
+        printf '\n  0) 退出\n\n请选择 [1]：'
+        IFS= read -r reply || return 0
+        case "$reply" in
+            ""|1) panel_only; return ;;
+            2) REBUILD=true ;;
+            0) return 0 ;;
+            *) err "无效选项"; return 1 ;;
+        esac
+    fi
+    UNIT=/etc/systemd/system/sing-box.service
+    if [[ "$OS" == alpine ]]; then UNIT=/etc/init.d/sing-box; fi
+    TYPES=(shadowsocks hysteria2 tuic vless anytls)
+    declare -gA ENABLED=() PORTS=() USED=()
+    METHOD=2022-blake3-aes-128-gcm
+    CUSTOM_IP=""; NODE_SUFFIX=""; SNI=""; PSK=""
+    NEED_CERT=false; NEED_REALITY=false
+    choose_protocols
+    ask_settings
+    panel_heading "安装依赖和核心"
+    INSTALL_LOG=$(mktemp /var/log/sing-box-install.XXXXXX)
+    info "日志文件 · $INSTALL_LOG"
+    STAGE=""; PUBLISHING=false; WAS_ACTIVE=false; WAS_ENABLED=false
+    trap finish_install EXIT
+    trap 'exit 130' INT TERM HUP
+    install_deps >> "$INSTALL_LOG" 2>&1
+    lock_panel
+    if ! $REBUILD && [[ -e "$CONFIG_PATH" ]]; then err "已检测到新的配置，请重新运行"; return 1; fi
+    if ! command -v sing-box >/dev/null; then install_core >> "$INSTALL_LOG" 2>&1; fi
+    version
+    mkdir -p "$BASE"
+    STAGE=$(mktemp -d "$BASE/.install.XXXXXX")
+    MANAGED=(config.json .sb-meta.json .reality_pub .reality_sid .config_cache .protocols uris.txt certs/fullchain.pem certs/privkey.pem)
+    panel_heading "生成并校验配置"
+    make_candidates
+    write_service
+    publish_config
+    setup_rotation || warn "日志轮换设置失败"
+    ok "部署完成 · 输入 sb 打开管理面板"
+    printf '\n  配置文件    %s\n  服务文件    %s\n' "$CONFIG_PATH" "$UNIT"
+    panel_heading "客户端链接"
+    count=$(jq '.inbounds|length' "$CONFIG_PATH")
+    for ((i=0;i<count;i++)); do show_link "$i" 0 || warn "请在管理面板中查看链接"; done
+}
+
+installer_main "$@"

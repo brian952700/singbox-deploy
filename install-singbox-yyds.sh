@@ -392,6 +392,13 @@ pick_inbound() {
         | [.key,.value.type,.value.listen_port,(if .value.type=="shadowsocks" then 1 else (.value.users|length) end),.value.tag // "-"] | @tsv
     ' "$CONFIG_PATH") || return 1
     [[ -n "$rows" ]] || { warn "暂无符合条件的入站"; return 1; }
+    AUTO_IN=false
+    if [[ "$mode" == users && "$rows" != *$'\n'* ]]; then
+        IFS=$'\t' read -r IN_IDX IN_TYPE IN_PORT count IN_TAG <<< "$rows"
+        AUTO_IN=true
+        return 0
+    fi
+    if [[ "$mode" == users ]]; then panel_heading "用户管理 / 选择入站"; fi
     while IFS=$'\t' read -r id type port count tag; do
         positions+=("$id"); types+=("$type"); ports+=("$port"); tags+=("$tag")
         printf '  %s) %s · %s · 端口 %s · %s 个账号\n' "${#positions[@]}" "$(user_protocol_name "$type")" "$tag" "$port" "$count"
@@ -432,6 +439,9 @@ account_list() {
     local mode="$1" inbound="$IN_IDX" type="$IN_TYPE" port="$IN_PORT"
     local title rows page=0 query="" choice item n total start end result
     local -a matches=()
+    local back="返回入站列表" action
+    if $AUTO_IN; then back="返回主菜单"; fi
+    if $AUTO_IN && [[ "${SHORTCUT:-}" == u || "${SHORTCUT:-}" == users ]]; then back="退出"; fi
     title="$(user_protocol_name "$type") · $IN_TAG"
     if [[ "$type" == shadowsocks ]]; then show_link "$inbound" 0 || true; panel_pause; return 0; fi
     while true; do
@@ -444,7 +454,7 @@ account_list() {
         end=$((start + PAGE_SIZE))
         if (( end > total )); then end=$total; fi
         panel_heading "$title"
-        printf '  端口 %s · %s 个匹配账号' "$port" "$total"
+        printf '  端口 %s · %s 个账号' "$port" "$total"
         if [[ -n "$query" ]]; then printf ' · 筛选 %s' "$query"; fi
         printf '\n\n'
         if [[ "$mode" == links && "$total" == 1 && -z "$query" ]]; then
@@ -462,22 +472,35 @@ account_list() {
         if (( total > PAGE_SIZE )); then
             printf '  P) 上一页    J) 下一页    %s/%s\n' "$((page+1))" "$(((total+PAGE_SIZE-1)/PAGE_SIZE))"
         fi
-        printf '  F) 筛选用户（留空清除）\n'
         if [[ "$mode" == users ]]; then
-            printf '  N) 新增用户（可批量）\n'
+            printf '  N  新增    例 N alice bob\n'
+            status_line 31 '  D  删除' '   例 D 2'
+            printf '  输入编号查看详情    F 筛选\n\n'
             if [[ "$type" != tuic ]]; then printf '  A) 当前入站共享出口（直接回车）\n'; fi
+        else
+            printf '  F) 筛选用户（留空清除）\n'
         fi
-        printf '\n  0) 返回入站列表\n\n请选择账号或操作：'
-        IFS= read -r choice || return 0
+        printf '\n  0) %s\n\n请选择账号或操作：' "$back"
+        read -r choice || return 0
+        action=view
+        if [[ "$mode" == users && "$choice" =~ ^[dD][[:space:]]*([0-9]*)$ ]]; then
+            action=delete
+            choice=${BASH_REMATCH[1]}
+            if [[ -z "$choice" ]]; then
+                printf '删除本页哪个编号（回车取消）：'
+                read -r choice || return 0
+                [[ -n "$choice" ]] || continue
+            fi
+            [[ "$choice" =~ ^[1-9][0-9]{0,6}$ ]] || { warn "请输入本页编号"; continue; }
+        fi
         case "$choice" in
             0) return 0 ;;
             f|F) printf '输入用户名关键词：'; IFS= read -r query || return 0; page=0 ;;
             p|P) if (( page > 0 )); then page=$((page-1)); fi ;;
             j|J) if (( end < total )); then page=$((page+1)); fi ;;
-            n|N)
+            n|N|[nN]' '*)
                 [[ "$mode" == users ]] || { warn "请选择账号编号"; continue; }
-                user_action "$inbound" "$type" "$port" 0 add || true
-                panel_pause ;;
+                user_action "$inbound" "$type" "$port" 0 add "${choice:1}" || true ;;
             a|A|"")
                 [[ "$mode" == users && "$type" != tuic ]] || { warn "请选择账号编号"; continue; }
                 shared_exit_menu "$inbound" "$type" "$port" "$title" || return 1 ;;
@@ -487,7 +510,9 @@ account_list() {
                 fi
                 item=${matches[choice-1]}
                 result=${item%%$'\t'*}
-                if [[ "$mode" == links ]]; then
+                if [[ "$action" == delete ]]; then
+                    user_action "$inbound" "$type" "$port" "$result" delete || true
+                elif [[ "$mode" == links ]]; then
                     show_link "$inbound" "$result" || true
                     panel_pause
                 else
@@ -501,9 +526,10 @@ accounts() {
     local mode="$1" title="用户管理"
     [[ "$mode" != links ]] || title="查看节点链接"
     while true; do
-        panel_heading "$title / 选择入站"
+        if [[ "$mode" == links ]]; then panel_heading "$title / 选择入站"; fi
         pick_inbound "$mode" || return 0
         account_list "$mode" || warn "请核对入站配置"
+        if $AUTO_IN; then return 0; fi
     done
 }
 
@@ -595,8 +621,11 @@ shared_exit_menu() {
 new_accounts() {
     local inbound="$1" type="$2" count="$3" line name flow="" uuid pass
     local -a names
-    printf '用户名（1–32 位字母、数字、点、下划线或连字符）\n多个名字用空格隔开，留空取消：'
-    IFS= read -r line || return 0
+    line=${4:-}
+    if [[ -z "$line" ]]; then
+        printf '输入用户名（可用空格分隔多个，回车取消）：'
+        IFS= read -r line || return 0
+    fi
     read -r -a names <<< "$line"
     (( ${#names[@]} )) || return 0
     if [[ "$type" == vless ]]; then
@@ -617,6 +646,7 @@ new_accounts() {
         | ($names|length)==($names|unique|length) and
           ((.inbounds[$i].users|map(.name)) as $used | ($names - $used | length)==($names|length))
     ' "$TX/original.json" >/dev/null; then warn "用户名重复，整批均未添加"; return 1; fi
+    printf '  %s · %s · 端口 %s\n' "$(user_protocol_name "$type")" "$IN_TAG" "$IN_PORT"
     printf '\n  将添加 %s 个账号 · %s\n' "${#names[@]}" "${names[*]}"
     confirm "确认一次应用全部账号？运行中的服务会重启" || return 0
     jq -e --slurpfile data "$TX/data" --argjson i "$inbound" '.inbounds[$i].users += $data' \
@@ -635,12 +665,19 @@ user_action() (
         .inbounds[$i] | select(.type==$t and (.listen_port|tostring)==$p) | .users|length
     ' "$TX/original.json") || { err "入站已变化，请重新选择"; return 1; }
     case "$action" in
-        add) new_accounts "$inbound" "$type" "$count"; return ;;
+        add) new_accounts "$inbound" "$type" "$count" "${6:-}"; return ;;
         delete)
+            if [[ -n "${6:-}" ]]; then
+                index=$(jq -er --argjson i "$inbound" --arg n "$6" '
+                    [.inbounds[$i].users | to_entries[] | select(.value.name==$n) | .key]
+                    | select(length==1) | .[0]' "$TX/original.json") ||
+                    { err "该入站没有唯一匹配的用户名，未删除"; return 1; }
+            fi
             if (( count <= 1 )); then warn "每个入站至少保留一个用户"; return 0; fi
             name=$(jq -er --argjson i "$inbound" --argjson j "$index" '
                 .inbounds[$i].users[$j] | select(. != null) | .name // "未命名账号"
             ' "$TX/original.json") || return 1
+            printf '  %s · %s · 端口 %s\n' "$(user_protocol_name "$type")" "$IN_TAG" "$port"
             status_line 31 '删除用户' "「$name」的链接将失效，运行中的服务会重启。"
             confirm "确认删除？" || return 0 ;;
         bind|bind_all)
@@ -951,7 +988,7 @@ show_menu() {
         printf '  %s\n\n' "$summary"
     else warn "配置异常，请选择 4 检查配置"; fi
     panel_section "用户与节点"
-    printf '    1) 查看节点链接\n    2) 用户管理\n\n'
+    printf '    1) 查看节点链接\n    2) 用户管理（快捷命令 sb u）\n\n'
     panel_section "配置与服务"
     printf '    3) 修改入站端口\n    4) 查看或编辑配置\n    5) 服务与日志\n\n'
     panel_section "系统维护"
@@ -964,6 +1001,25 @@ panel_main() {
     local choice
     check_root
     lock_panel
+    local SHORTCUT=${1:-} rc=0
+    case "$SHORTCUT" in
+        u|users) accounts users; return ;;
+        add|del)
+            shift
+            if [[ "$SHORTCUT" == del && ( $# != 1 || -z "${1:-}" ) ]]; then
+                err "用法：sb del 用户名"; return 1
+            fi
+            pick_inbound users || return 0
+            if [[ "$SHORTCUT" == add ]]; then
+                user_action "$IN_IDX" "$IN_TYPE" "$IN_PORT" 0 add "$*" || rc=$?
+            else
+                user_action "$IN_IDX" "$IN_TYPE" "$IN_PORT" 0 delete "$1" || rc=$?
+            fi
+            if (( rc == 10 )); then return 0; fi
+            return "$rc" ;;
+        "") ;;
+        *) info "用法：sb | sb u | sb add 用户名… | sb del 用户名"; return 1 ;;
+    esac
     while true; do
         show_menu
         IFS= read -r choice || return 0
@@ -981,7 +1037,7 @@ panel_main() {
     done
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then panel_main; fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then panel_main "$@"; fi
 SB_SCRIPT
 }
 
